@@ -117,11 +117,7 @@ class TestNotebookGenerationAndValidation:
         assert val_result.success is True
         assert len(val_result.errors) == 0
 
-        # Verify cleaned dataset saved by notebook dropped the columns
-        cleaned_csv = mgr.get_path("cleaned_data") / "cleaned_dataset.csv"
-        cleaned_df = pd.read_csv(cleaned_csv)
-        assert "leaky_score" not in cleaned_df.columns
-        assert "patient_id" not in cleaned_df.columns
-        assert "feat1" in cleaned_df.columns
-        assert "target" in cleaned_df.columns
-
+        # Notebook inspection must never write into the training outputs.
+        assert not (mgr.get_path("cleaned_data") / "cleaned_dataset.csv").exists()
+        assert "leaky_score" in str(nb_dict["cells"])
+        assert "patient_id" in str(nb_dict["cells"])

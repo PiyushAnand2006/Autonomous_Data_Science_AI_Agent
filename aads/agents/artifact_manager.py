@@ -147,13 +147,15 @@ class ArtifactManager:
 
         canonical_name = f"original_dataset{src.suffix}"
         canonical_dest = self.get_path("raw_data") / canonical_name
-        if canonical_dest != dest:
+        if src.stat().st_size >= 64 * 1024**2:
+            canonical_dest = dest
+        elif canonical_dest != dest:
             shutil.copy2(str(src), str(canonical_dest))
 
         record = ArtifactRecord(
             artifact_type=ArtifactType.RAW_DATA,
             path=str(canonical_dest.relative_to(run_dir)),
-            description=f"Immutable copy of original dataset: {canonical_name}",
+            description=f"Immutable copy of original dataset: {canonical_dest.name}",
         )
         self._artifacts.append(record)
 

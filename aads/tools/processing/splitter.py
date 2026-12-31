@@ -50,6 +50,15 @@ def split_dataset(
     if n_samples < 5:
         raise DataLoadError(f"Dataset has only {n_samples} rows; cannot perform train/test split.")
 
+    if test_size + val_size >= 1:
+        raise DataLoadError("Test and validation fractions must leave training rows")
+    if task_type == TaskType.CLASSIFICATION:
+        counts = y.value_counts()
+        sizes = [int(np.ceil(n_samples * part)) for part in (test_size, val_size) if part]
+        sizes.append(n_samples - sum(sizes))
+        if len(counts) < 2 or counts.min() < 2 or min(sizes) < len(counts):
+            raise DataLoadError("Need at least two classes and enough rows per class for each split")
+
     # 1. Temporal splitting (if time_column specified)
     if time_column and time_column in df.columns:
         sorted_indices = df[time_column].sort_values().index
@@ -94,6 +103,9 @@ def split_dataset(
     else:
         X_train, y_train = X_train_val, y_train_val
         X_val, y_val = pd.DataFrame(columns=X.columns), pd.Series(dtype=y.dtype)
+
+    if task_type == TaskType.CLASSIFICATION and y_train.nunique() != y.nunique():
+        raise DataLoadError("A class is absent from training. Add more labeled rows.")
 
     logger.info(
         "dataset_split_completed",

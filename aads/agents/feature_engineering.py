@@ -91,7 +91,7 @@ class FeatureEngineeringAgent:
             parsed = json.loads(raw)
             drops = [c for c in parsed.get("drop_features", []) if c in X_train.columns]
             interactions = parsed.get("domain_interactions", [])
-            return drops, interactions
+            return drops, interactions if isinstance(interactions, list) else []
         except Exception as e:
             logger.debug("ai_feature_engineering_consultation_skipped", error=str(e))
             return [], []
@@ -127,50 +127,31 @@ class FeatureEngineeringAgent:
             max_new_features=10,
         )
 
-        X_val_fe = None
-        if X_val is not None and len(X_val) > 0:
-            _, X_val_fe, _ = generate_candidate_features(
-                X_train=X_train,
-                X_test=X_val,
-                y_train=y_train,
-                task_type=task_type,
-                max_new_features=10,
-            )
+        from aads.tools.processing.feature_engineer import apply_features
+        X_val_fe = apply_features(X_val, log["created_features"]) if X_val is not None and len(X_val) else None
+        log["inputs"] = list(X_train.columns)
 
         # AI Cognitive Feature Selection & Domain Synthesis
         ai_drops, ai_interactions = self._consult_ai_feature_engineering(X_train, y_train, state)
 
         # 1. Apply AI Domain Interactions
-        for inter in ai_interactions:
-            try:
-                name = inter.get("name")
-                c1 = inter.get("col1")
-                c2 = inter.get("col2")
-                op = inter.get("op", "/")
-                if c1 in X_train_fe.columns and c2 in X_train_fe.columns and name:
-                    if op == "/":
-                        X_train_fe[name] = X_train_fe[c1] / (X_train_fe[c2].abs() + 1e-6)
-                        X_test_fe[name] = X_test_fe[c1] / (X_test_fe[c2].abs() + 1e-6)
-                        if X_val_fe is not None:
-                            X_val_fe[name] = X_val_fe[c1] / (X_val_fe[c2].abs() + 1e-6)
-                    elif op == "*":
-                        X_train_fe[name] = X_train_fe[c1] * X_train_fe[c2]
-                        X_test_fe[name] = X_test_fe[c1] * X_test_fe[c2]
-                        if X_val_fe is not None:
-                            X_val_fe[name] = X_val_fe[c1] * X_val_fe[c2]
-                    elif op == "+":
-                        X_train_fe[name] = X_train_fe[c1] + X_train_fe[c2]
-                        X_test_fe[name] = X_test_fe[c1] + X_test_fe[c2]
-                        if X_val_fe is not None:
-                            X_val_fe[name] = X_val_fe[c1] + X_val_fe[c2]
-                    elif op == "-":
-                        X_train_fe[name] = X_train_fe[c1] - X_train_fe[c2]
-                        X_test_fe[name] = X_test_fe[c1] - X_test_fe[c2]
-                        if X_val_fe is not None:
-                            X_val_fe[name] = X_val_fe[c1] - X_val_fe[c2]
-                    log["created_features"].append({"name": name, "type": f"ai_domain_{op}", "source": [c1, c2]})
-            except Exception as e:
-                logger.debug("ai_interaction_application_failed", error=str(e))
+        for inter in ai_interactions[:6]:
+            if not isinstance(inter, dict):
+                continue
+            name, a, b, op = (inter.get(k) for k in ("name", "col1", "col2", "op"))
+            if not all(isinstance(x, str) and x for x in (name, a, b, op)):
+                continue
+            if op not in ("/", "*", "+", "-") or name in X_train_fe or name == state.target_column:
+                continue
+            if not all(c in X_train and pd.api.types.is_numeric_dtype(X_train[c]) for c in (a, b)):
+                continue
+            spec = {"name": name, "type": f"ai_domain_{op}", "source": [a, b]}
+            X_train_fe = apply_features(X_train_fe, [spec])
+            X_test_fe = apply_features(X_test_fe, [spec])
+            if X_val_fe is not None:
+                X_val_fe = apply_features(X_val_fe, [spec])
+            log["created_features"].append(spec)
+            log["retained_features"].append(name)
 
         # 2. Apply AI Noise Pruning (Drop non-predictive features only if confirmed zero-variance or explicitly triaged)
         if ai_drops:
@@ -195,7 +176,7 @@ class FeatureEngineeringAgent:
                 fe_dir = self.artifact_manager.get_path("feature_engineered_data")
 
                 # Export full feature engineered dataset as CSV and Parquet
-                full_fe_df = pd.concat([X_train_fe, X_test_fe], axis=0).reset_index(drop=True)
+                full_fe_df = pd.concat([X_train_fe, X_val_fe, X_test_fe], axis=0).reset_index(drop=True)
                 fe_csv_path = fe_dir / "feature_engineered_dataset.csv"
                 full_fe_df.to_csv(fe_csv_path, index=False)
 
@@ -223,7 +204,7 @@ class FeatureEngineeringAgent:
                     description="Detailed log of generated feature candidates",
                 )
             except Exception as e:
-                logger.warning("feature_engineering_artifact_save_failed", error=str(e))
+                raise RuntimeError("feature_engineering_artifact_save_failed") from e
 
         # Log decision
         state.add_decision(

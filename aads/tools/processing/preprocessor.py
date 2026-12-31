@@ -109,6 +109,30 @@ class AdaptivePreprocessor(BaseEstimator, TransformerMixin):
         self.feature_names_ = names
         return self
 
+    def transform_raw(self, raw: pd.DataFrame) -> pd.DataFrame:
+        """Replay the training recipe without refitting or removing inference rows."""
+        from aads.tools.processing.cleaner import _HIDDEN_NULL_STRINGS
+        from aads.tools.processing.feature_engineer import apply_features
+
+        df = raw.copy()
+        for name, (source, part) in self.cleaning_["dates"].items():
+            dates = pd.to_datetime(df[source], errors="coerce", format="mixed")
+            df[name] = getattr(dates.dt, part)
+        for name, spec in self.cleaning_["imputations"].items():
+            if name not in self.input_columns_:
+                continue
+            values = df[name]
+            if spec["strategy"] == "median":
+                values = pd.to_numeric(values, errors="coerce").astype(float)
+            else:
+                values = values.mask(values.astype(str).str.strip().str.lower().isin(_HIDDEN_NULL_STRINGS))
+            df[name] = values.fillna(spec["value"])
+        for spec in self.cleaning_["winsorized_columns"]:
+            name = spec["column"]
+            if name in self.input_columns_:
+                df[name] = df[name].clip(spec["lower"], spec["upper"])
+        return self.transform(apply_features(df[self.input_columns_], self.feature_recipe_))
+
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:
         X_df = pd.DataFrame(X).copy().replace([np.inf, -np.inf], np.nan)
         parts: list[pd.DataFrame] = []

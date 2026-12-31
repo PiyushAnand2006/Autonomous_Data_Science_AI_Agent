@@ -102,18 +102,29 @@ class ReportGeneratorAgent:
         """
         logger.info("report_generator_agent_start", run_id=state.run_id, model=best_model_name)
 
-        ai_narrative = self._generate_ai_narrative(state, best_model_name, best_metrics)
+        if eval_report and "summary" in eval_report:
+            summary_md = readme_md = eval_report["summary"]
+        else:
+            ai_narrative = self._generate_ai_narrative(state, best_model_name, best_metrics)
 
-        summary_md = build_executive_summary_md(
-            state=state,
-            best_model_name=best_model_name,
-            best_metrics=best_metrics,
-            eval_report=eval_report,
-            top_models=top_models,
-            ai_narrative=ai_narrative,
-        )
-        readme_md = build_project_readme_md(state, best_model_name, best_metrics)
+            summary_md = build_executive_summary_md(
+                state=state,
+                best_model_name=best_model_name,
+                best_metrics=best_metrics,
+                eval_report=eval_report,
+                top_models=top_models,
+                ai_narrative=ai_narrative,
+            )
+            readme_md = build_project_readme_md(state, best_model_name, best_metrics)
 
+        if state.scan_summary:
+            info = state.scan_summary
+            scope = (f"**Data coverage** — scanned {info['source_rows']:,} rows. Profiling used "
+                     f"{info['working_rows']:,} rows ({info['selection']}). "
+                     "Health and charts refer to that working set. See 10_Metadata/source_scan.json "
+                     "for full-source counts, missing values and numeric statistics.\n\n")
+            summary_md = scope + summary_md
+            readme_md = scope + readme_md
         state.mark_phase_complete("report_generation")
 
         if self.artifact_manager:
@@ -138,7 +149,7 @@ class ReportGeneratorAgent:
                         description="Executive summary formatted Microsoft Word document (.docx)",
                     )
                 except Exception as e_docx:
-                    logger.warning("docx_export_failed", error=str(e_docx))
+                    raise RuntimeError("docx_export_failed") from e_docx
 
                 pdf_path = rep_dir / "executive_summary.pdf"
                 try:
@@ -149,7 +160,7 @@ class ReportGeneratorAgent:
                         description="Executive summary publication-ready PDF document (.pdf)",
                     )
                 except Exception as e_pdf:
-                    logger.warning("pdf_export_failed", error=str(e_pdf))
+                    raise RuntimeError("pdf_export_failed") from e_pdf
 
                 # Write README at run root
                 if self.artifact_manager.current_run_dir:
@@ -157,7 +168,7 @@ class ReportGeneratorAgent:
                     readme_path.write_text(readme_md, encoding="utf-8")
 
             except Exception as e:
-                logger.warning("report_save_failed", error=str(e))
+                raise RuntimeError("report_save_failed") from e
 
         state.add_decision(
             DecisionRecord(

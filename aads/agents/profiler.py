@@ -74,7 +74,7 @@ class ProfilerAgent:
             memory_mb=profile.memory_mb,
             missing_cells=profile.total_missing_cells,
             duplicate_rows=profile.duplicate_rows,
-            execution_engine=profile.recommended_engine,
+            execution_engine="duckdb" if state.scan_summary else ("pyarrow" if self.config.event_interval else self.config.default_engine),
         )
 
         state.dataset_meta = meta
@@ -93,14 +93,14 @@ class ProfilerAgent:
                     description="Comprehensive statistical profile of the dataset",
                 )
             except Exception as e:
-                logger.warning("profiler_artifact_save_failed", error=str(e))
+                raise RuntimeError("profiler_artifact_save_failed") from e
 
         # Log decision
         state.add_decision(
             DecisionRecord(
                 agent="profiler",
                 action="profile_dataset",
-                reason=f"Profiled {profile.n_rows} rows and {profile.n_cols} cols; selected {profile.recommended_engine.value} engine.",
+                reason=f"Profiled {profile.n_rows} rows and {profile.n_cols} cols; using pandas.",
                 approval_mode=state.autonomy_mode,
                 details={
                     "shape": [profile.n_rows, profile.n_cols],

@@ -38,6 +38,7 @@ class SplitManager:
         test_size: Optional[float] = None,
         val_size: Optional[float] = None,
         time_column: Optional[str] = None,
+        partitions=None,
     ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.Series, pd.Series, pd.Series]:
         """Perform train/val/test split and export to 04_ML_Ready_Data/.
 
@@ -61,7 +62,7 @@ class SplitManager:
                         found = True
                         break
             if not found:
-                target = df.columns[-1]
+                raise ValueError(f"Unknown target column: {target}")
             state.target_column = target
 
         t_size = test_size if test_size is not None else self.config.test_size
@@ -76,15 +77,11 @@ class SplitManager:
             val_size=v_size,
         )
 
-        X_train, X_val, X_test, y_train, y_val, y_test = split_dataset(
-            df=df,
-            target_column=target,
-            test_size=t_size,
-            val_size=v_size,
-            task_type=task_type,
-            random_state=state.random_seed,
-            time_column=time_column,
-        )
+        if partitions is None:
+            partitions = split_dataset(df, target, t_size, v_size, task_type, state.random_seed, time_column)
+        _, _, _, y_train, y_val, y_test = partitions
+        features = df.drop(columns=target)
+        X_train, X_val, X_test = (features.loc[y.index] for y in (y_train, y_val, y_test))
 
         state.mark_phase_complete("split")
 
@@ -108,7 +105,7 @@ class SplitManager:
                     pd.DataFrame({target: y_val}).to_parquet(ml_dir / "y_val.parquet", index=False)
 
             except Exception as e:
-                logger.warning("split_artifact_save_failed", error=str(e))
+                raise RuntimeError("split_artifact_save_failed") from e
 
         # Log decision
         state.add_decision(

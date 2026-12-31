@@ -220,7 +220,7 @@ class EDAAgent:
                     description="EDA statistical findings and insight registry",
                 )
             except Exception as e:
-                logger.warning("eda_findings_save_failed", error=str(e))
+                raise RuntimeError("eda_findings_save_failed") from e
 
         # Log decision
         state.add_decision(

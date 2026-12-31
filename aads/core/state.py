@@ -56,6 +56,7 @@ class RunState(BaseModel):
     autonomy_mode: AutonomyMode = Field(
         default=AutonomyMode.SEMI_AUTONOMOUS,
     )
+    scan_summary: dict[str, Any] = Field(default_factory=dict)
     user_constraints: dict[str, Any] = Field(
         default_factory=dict,
         description="Optional constraints (metric, model family, time budget, etc.)",
@@ -166,6 +167,7 @@ class RunState(BaseModel):
 
     def mark_phase_complete(self, phase: str) -> None:
         """Mark a phase as completed and update current_phase."""
+        self.current_phase = phase
         if phase not in self.completed_phases:
             self.completed_phases.append(phase)
 

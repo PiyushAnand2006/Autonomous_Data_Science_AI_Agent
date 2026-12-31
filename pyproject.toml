@@ -13,6 +13,7 @@ license = {text = "MIT"}
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0",
+    "psutil>=6,<8",
     "pytest-cov",
     "ruff",
     "mypy",

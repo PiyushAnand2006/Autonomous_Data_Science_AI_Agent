@@ -133,3 +133,30 @@ class TestEndToEndPipeline:
         assert (run_dir / "05_Notebook" / "autonomous_analysis.ipynb").exists()
         assert (run_dir / "06_Models" / "model_comparison.json").exists()
         assert len(list((run_dir / "06_Models").glob("model_*.pkl"))) >= 3
+
+
+@pytest.mark.parametrize("goal,task", [
+    ("Describe the data", TaskType.DESCRIPTIVE),
+    ("Cluster customers", TaskType.CLUSTERING),
+    ("Anomaly detection", TaskType.ANOMALY),
+    ("Forecast future sales", TaskType.FORECASTING),
+])
+def test_other_objectives(tmp_path, goal, task):
+    n = 60
+    df = pd.DataFrame({"date": pd.date_range("2025-01-01", periods=n),
+                       "volume": np.arange(n) % 8, "sales": np.arange(n) * 1.5})
+    path = tmp_path / "input.csv"
+    df.sample(frac=1, random_state=42).to_csv(path, index=False)
+    result = AADSOrchestrator(storage_root=tmp_path).run_pipeline(
+        path, goal, target_column="sales" if task == TaskType.FORECASTING else None)
+    assert result["state"].task_type == task
+    root = Path(result["run_dir"])
+    assert (root / "08_Reports/executive_summary.md").exists()
+    if task == TaskType.FORECASTING:
+        labels = [pd.read_parquet(root / f"04_ML_Ready_Data/y_{p}.parquet").sales
+                  for p in ("train", "val", "test")]
+        assert labels[0].max() < labels[1].min() < labels[1].max() < labels[2].min()
+    elif task == TaskType.DESCRIPTIVE:
+        assert "ml_experiment" not in result["state"].completed_phases
+    else:
+        assert (root / "09_Experiments/assignments.csv").exists()

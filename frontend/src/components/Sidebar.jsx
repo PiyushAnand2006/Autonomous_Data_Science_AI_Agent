@@ -18,7 +18,7 @@ function readCollapsed() {
   }
 }
 
-export function Sidebar({ activeTab, setActiveTab, onOpenSettings, executionMode }) {
+export function Sidebar({ user, signOut, activeTab, setActiveTab, onOpenSettings, executionMode }) {
   const [backend, setBackend] = useState('checking');
   const [collapsed, setCollapsed] = useState(readCollapsed);
 
@@ -100,6 +100,7 @@ export function Sidebar({ activeTab, setActiveTab, onOpenSettings, executionMode
       </nav>
 
       <div className="sidebar-foot">
+        {user && <button className="nav-item" onClick={signOut} title={user}>Sign out</button>}
         <div className="backend-status" title={`Backend ${backend}`}>
           <span className={`status-dot ${backend === 'online' ? 'online' : backend === 'offline' ? 'offline' : ''}`} />
           <span>

@@ -8,10 +8,8 @@ Launch via:
 from __future__ import annotations
 
 import io
-import json
 import os
 import sys
-import tempfile
 import uuid
 import zipfile
 from pathlib import Path
@@ -26,7 +24,7 @@ import streamlit as st
 
 from aads.agents.orchestrator import AADSOrchestrator
 from aads.core.config import AADSConfig
-from aads.core.paths import ensure_within, sanitize_filename
+from aads.core.paths import sanitize_filename
 from aads.core.llm import DEFAULT_PROVIDER_MODELS, list_provider_models, test_llm_connection
 from aads.core.schemas import AutonomyMode, ExecutionEngine
 from aads.scripts.generate_sample_data import generate_churn_dataset
@@ -78,14 +76,6 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-from aads.core.settings import (
-    load_user_settings,
-    save_user_settings,
-    get_stored_api_key,
-    set_stored_api_key,
-)
-
-
 def init_session_state():
     if "latest_result" not in st.session_state:
         st.session_state.latest_result = None
@@ -98,11 +88,12 @@ init_session_state()
 # ──────────────────────────────────────────────────────────────────────────────
 # SIDEBAR CONFIGURATION (WITH PERSISTENT MEMORY)
 # ──────────────────────────────────────────────────────────────────────────────
-user_settings = load_user_settings()
+user_settings = st.session_state.setdefault("preferences", {})
+save_user_settings = user_settings.update
 st.sidebar.title("⚙️ AADS Configuration")
 
 # 1. Execution Mode: Local vs AI
-saved_mode = user_settings.get("execution_mode", "ai")
+saved_mode = user_settings.get("execution_mode", "local")
 mode_options = ["💻 Local Machine Mode (Offline)", "✨ AI-Powered Mode (LLM Assisted)"]
 mode_default_idx = 1 if saved_mode == "ai" else 0
 
@@ -141,17 +132,13 @@ if is_ai_mode:
         save_user_settings({"selected_provider": selected_provider})
 
     # Stored API key for this provider
-    saved_key = get_stored_api_key(selected_provider)
+
     api_key_input = st.sidebar.text_input(
         f"{selected_provider.upper()} API Key",
-        value=saved_key,
+        key=f"key_{selected_provider}",
         type="password",
-        help="Saved automatically to persistent memory (.aads_user_settings.json).",
+        help="Used in this session only.",
     )
-
-    # Auto-save API key if modified
-    if api_key_input != saved_key:
-        set_stored_api_key(selected_provider, api_key_input)
 
     # Stored models list for this provider
     stored_models_map = user_settings.get("provider_models_cache", {})
@@ -166,7 +153,7 @@ if is_ai_mode:
     # Dynamic model fetch & connection test buttons
     btn_col1, btn_col2 = st.sidebar.columns(2)
     with btn_col1:
-        if st.button("🔄 Fetch Models", use_container_width=True):
+        if st.button("🔄 Fetch Models", width="stretch"):
             with st.status("Fetching models..."):
                 fetched = list_provider_models(selected_provider, api_key_input)
                 st.session_state.provider_models = fetched
@@ -175,7 +162,7 @@ if is_ai_mode:
                 st.success(f"Fetched {len(fetched)} models!")
 
     with btn_col2:
-        if st.button("⚡ Test API", use_container_width=True):
+        if st.button("⚡ Test API", width="stretch"):
             with st.status("Testing connection..."):
                 # Use current saved model or first available
                 test_model = user_settings.get(f"selected_model_{selected_provider}") or (st.session_state.provider_models[0] if st.session_state.provider_models else "default")
@@ -207,41 +194,13 @@ if is_ai_mode:
 st.sidebar.markdown("---")
 st.sidebar.subheader("🛠️ Engine & Runtime")
 
-autonomy_choice = st.sidebar.selectbox(
-    "Autonomy Level",
-    options=["Fully Autonomous", "Semi-Autonomous", "Manual"],
-    index=0,
-)
-autonomy_mode = (
-    AutonomyMode.FULLY_AUTONOMOUS
-    if autonomy_choice == "Fully Autonomous"
-    else AutonomyMode.SEMI_AUTONOMOUS
-    if autonomy_choice == "Semi-Autonomous"
-    else AutonomyMode.MANUAL_APPROVAL
-)
-
-engine_choice = st.sidebar.selectbox(
-    "Processing Engine",
-    options=["Pandas (Default)", "Polars", "DuckDB"],
-    index=0,
-)
-selected_engine = (
-    ExecutionEngine.PANDAS
-    if "Pandas" in engine_choice
-    else ExecutionEngine.POLARS
-    if "Polars" in engine_choice
-    else ExecutionEngine.DUCKDB
-)
-
+autonomy_mode = AutonomyMode.FULLY_AUTONOMOUS
+selected_engine = ExecutionEngine(st.sidebar.selectbox("Data reader (Excel requires pandas)", ["pandas", "polars", "duckdb"]))
+forecast_horizon = st.sidebar.number_input("Forecast periods (0 for evaluation only)", 0, 4096, 7)
+time_column = st.sidebar.text_input("Time column (optional)")
 random_seed = st.sidebar.number_input("Random Seed", min_value=0, max_value=999999, value=42)
 
-# Storage location empty by default
-storage_dir = st.sidebar.text_input(
-    "Storage Location (Leave empty for default)",
-    value="",
-    help="Leave empty by default to prevent repository clutter. Will default to storage/runs.",
-)
-
+storage_dir = ""
 # ──────────────────────────────────────────────────────────────────────────────
 # MAIN UI
 # ──────────────────────────────────────────────────────────────────────────────
@@ -274,10 +233,14 @@ with tabs[0]:
                 temp_dir = Path("storage/temp_uploads")
                 temp_dir.mkdir(parents=True, exist_ok=True)
                 original_name = sanitize_filename(uploaded_file.name)
-                # Server-generated name: no user text reaches the filesystem path
-                data_path = temp_dir / f"{uuid.uuid4().hex}{Path(original_name).suffix}"
-                with open(data_path, "wb") as f:
-                    f.write(uploaded_file.getbuffer())
+                saved = st.session_state.get("saved_upload")
+                if saved and saved[0] == uploaded_file.file_id and saved[1].exists():
+                    data_path = saved[1]
+                else:
+                    data_path = temp_dir / f"{uuid.uuid4().hex}{Path(original_name).suffix.lower()}"
+                    with data_path.open("xb") as f:
+                        f.write(uploaded_file.getbuffer())
+                    st.session_state.saved_upload = (uploaded_file.file_id, data_path)
                 st.success(f"Uploaded: `{original_name}`")
         else:
             sample_type = st.selectbox("Sample Dataset", ["Customer Churn (Classification)"])
@@ -286,16 +249,22 @@ with tabs[0]:
             data_path = sample_dir / "sample_churn.csv"
             if not data_path.exists():
                 generate_churn_dataset(data_path, n_samples=500)
-            st.info("Loaded `sample_churn.csv` (500 rows, 9 features)")
+            st.info("Loaded `sample_churn.csv` (500 rows, 9 columns)")
 
         # Preview dataset
         if data_path and data_path.exists():
             try:
-                preview_df = pd.read_csv(data_path) if data_path.suffix == ".csv" else pd.read_parquet(data_path)
+                from aads.tools.loaders.registry import LoaderRegistry
+                if data_path.suffix == ".parquet":
+                    from pyarrow.parquet import ParquetFile
+                    with ParquetFile(data_path) as file:
+                        preview_df = next(file.iter_batches(batch_size=6)).to_pandas()
+                else:
+                    preview_df = LoaderRegistry().load(data_path, nrows=6)
                 with st.expander("🔍 Dataset Preview", expanded=False):
-                    st.dataframe(preview_df.head(6), use_container_width=True)
+                    st.dataframe(preview_df.head(6), width="stretch")
             except Exception:
-                pass
+                st.warning("Dataset preview unavailable")
 
     with col2:
         st.subheader("2. Objective & Target")
@@ -304,19 +273,23 @@ with tabs[0]:
             value="Predict customer churn, discover key behavioral drivers, and export top performing ML models.",
             height=100,
         )
-        target_col = st.text_input("Target Column (Leave blank for auto-detection)", value="churn")
+        target_col = st.text_input("Target Column (Leave blank for auto-detection)", value="")
 
-        run_btn = st.button("🚀 Run Autonomous Pipeline", type="primary", use_container_width=True)
+        run_btn = st.button("🚀 Run Autonomous Pipeline", type="primary", width="stretch")
 
     if run_btn:
         if not data_path or not data_path.exists():
             st.error("Please provide or upload a valid dataset.")
         else:
+            if is_ai_mode and selected_provider != "ollama" and not api_key_input.strip():
+                st.error("Enter a provider key for this session")
+                st.stop()
             with st.status(f"🚀 Executing Autonomous Pipeline in {mode_badge} mode...", expanded=True) as status_box:
                 cfg_kwargs = {
                     "execution_mode": execution_mode_val,
                     "random_seed": random_seed,
                     "default_engine": selected_engine,
+                    "forecast_horizon": forecast_horizon, "time_column": time_column.strip() or None,
                     "top_models_count": 4,
                 }
                 if storage_dir and storage_dir.strip():
@@ -357,17 +330,34 @@ with tabs[0]:
         with m_col1:
             st.metric("Rank 1 Model", res["best_model_name"])
         with m_col2:
-            primary_val = list(res["best_metrics"].values())[0] if res["best_metrics"] else "N/A"
-            primary_key = list(res["best_metrics"].keys())[0].upper() if res["best_metrics"] else "SCORE"
+            primary_val = res["best_metrics"][res["selection_metric"]] if res["best_metrics"] else "N/A"
+            primary_key = res["selection_metric"].upper() if res["best_metrics"] else "SCORE"
             st.metric(f"Best {primary_key}", primary_val)
         with m_col3:
             st.metric("Top Models Exported", f"{len(res.get('top_models', [1]))} models")
         with m_col4:
-            st.metric("Data Health Score", f"{res['data_quality_report'].overall_score}/100")
+            st.metric(res["quality_label"], f"{res['data_quality_report'].overall_score}/100")
 
+        scan = res["state"].scan_summary
+        if scan:
+            st.info(f"Scanned {scan['source_rows']:,} rows. Profile uses {scan['working_rows']:,} rows ({scan['selection']}).")
+            if scan.get("refit_rows"):
+                st.write(f"Full fit used {scan['refit_rows']:,} rows.")
+        if res["test_metrics"]:
+            st.write("Independent test metrics", res["test_metrics"])
+        if res.get("baseline_rmse") is not None:
+            st.write("Last-value baseline RMSE", res["baseline_rmse"])
+        if res.get("warning"):
+            st.warning(res["warning"])
+        if res.get("forecast"):
+            output = Path(res["run_dir"]) / res["forecast"]["file"]
+            st.download_button("Download future forecast", output.read_bytes(), file_name=output.name, mime="text/csv")
         # Top-level Full Project ZIP download
         run_dir = Path(res["run_dir"])
-        if run_dir.exists():
+        large_project = sum(p.stat().st_size for p in run_dir.rglob("*") if p.is_file()) > 64 * 1024**2
+        if large_project:
+            st.info(f"Large project saved at {run_dir.resolve()}. Use the web API for streamed archives.")
+        elif run_dir.exists():
             zip_buffer = io.BytesIO()
             with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
                 for fpath in run_dir.rglob("*"):
@@ -381,7 +371,7 @@ with tabs[0]:
                 data=zip_buffer,
                 file_name=f"AI_Data_Science_Project_{res['run_id']}.zip",
                 mime="application/zip",
-                use_container_width=True,
+                width="stretch",
                 type="primary",
             )
 
@@ -413,7 +403,7 @@ with tabs[2]:
                     col_idx = idx % 2
                     with cols[col_idx]:
                         category = img_p.parent.name
-                        st.image(str(img_p), caption=f"[{category.upper()}] {img_p.name}", use_container_width=True)
+                        st.image(str(img_p), caption=f"[{category.upper()}] {img_p.name}", width="stretch")
             else:
                 st.warning("No charts found in visualizations folder.")
         else:
@@ -441,8 +431,7 @@ with tabs[3]:
                 t_time = tm.get("training_time", 0.0)
                 reason = tm.get("selection_reason", "")
 
-                slug = m_name.lower().replace("classifier", "_classifier").replace("regressor", "_regressor")
-                m_file = models_dir / f"model_{rank:02d}_{slug}.pkl"
+                m_file = models_dir / tm["filename"]
 
                 with st.container():
                     st.markdown(f"""
@@ -490,31 +479,10 @@ with tabs[3]:
                 pass
 
         if bench_df is not None and not bench_df.empty:
-            # Determine primary sort metric from task type
-            task_type_val = res.get("state")
-            is_regression = False
-            is_clustering = False
-            if task_type_val is not None:
-                tt = getattr(task_type_val, "task_type", None)
-                if tt is not None:
-                    is_regression = tt.value == "regression" if hasattr(tt, "value") else str(tt) == "regression"
-                    is_clustering = tt.value == "clustering" if hasattr(tt, "value") else str(tt) == "clustering"
-
-            if is_regression:
-                sort_col = "rmse" if "rmse" in bench_df.columns else None
-                sort_ascending = True
-            elif is_clustering:
-                sort_col = "silhouette" if "silhouette" in bench_df.columns else None
-                sort_ascending = False
+            if "rank" in bench_df.columns:
+                bench_df = bench_df.rename(columns={"rank": "Rank"})
             else:
-                sort_col = "f1" if "f1" in bench_df.columns else ("accuracy" if "accuracy" in bench_df.columns else None)
-                sort_ascending = False
-
-            if sort_col and sort_col in bench_df.columns:
-                bench_df = bench_df.sort_values(sort_col, ascending=sort_ascending).reset_index(drop=True)
-
-            # Add rank column
-            bench_df.insert(0, "Rank", range(1, len(bench_df) + 1))
+                bench_df["Rank"] = range(1, len(bench_df) + 1)
 
             # Rename 'model' column to 'Model' for readability
             if "model" in bench_df.columns:
@@ -540,9 +508,9 @@ with tabs[3]:
                 return [""] * len(row)
 
             styled_df = bench_df.style.apply(_highlight_best, axis=1)
-            st.dataframe(styled_df, use_container_width=True, hide_index=True)
+            st.dataframe(styled_df, width="stretch", hide_index=True)
 
-            st.caption(f"Showing all {len(bench_df)} evaluated model candidates, ranked by {'RMSE (lower is better)' if is_regression else 'Silhouette (higher is better)' if is_clustering else 'F1 Score (higher is better)'}. The best model is highlighted in green.")
+            st.caption(f"Showing {len(bench_df)} candidates in validation rank order.")
         else:
             st.info("No benchmark data found for this run.")
 
@@ -569,24 +537,12 @@ with tabs[4]:
         </div>
         """, unsafe_allow_html=True)
 
-        zip_buf_tab5 = io.BytesIO()
-        with zipfile.ZipFile(zip_buf_tab5, "w", zipfile.ZIP_DEFLATED) as zf:
-            for fpath in run_dir.rglob("*"):
-                if fpath.is_file():
-                    arcname = f"AI_Data_Science_Project/{fpath.relative_to(run_dir)}"
-                    zf.write(fpath, arcname)
-        zip_buf_tab5.seek(0)
-        zip_size_mb = round(len(zip_buf_tab5.getvalue()) / (1024 * 1024), 2)
-
-        st.download_button(
-            f"⬇️ Download Entire Project Archive (.ZIP) — [{zip_size_mb} MB]",
-            data=zip_buf_tab5,
-            file_name=f"AI_Data_Science_Project_{res['run_id']}.zip",
-            mime="application/zip",
-            use_container_width=True,
-            type="primary",
-            key="dl_zip_hero",
-        )
+        if large_project:
+            st.info(f"Open the local project at {run_dir.resolve()}")
+        elif run_dir.exists():
+            st.download_button("Download project archive", data=zip_buffer.getvalue(),
+                               file_name=f"AI_Data_Science_Project_{res['run_id']}.zip",
+                               mime="application/zip", key="dl_zip_hero")
 
         st.markdown("---")
 
@@ -626,13 +582,16 @@ with tabs[4]:
                     with fc1:
                         st.markdown(f"📄 ` {str(rel_p)} ` &nbsp; <span style='color:#64748b; font-size:0.85rem;'>({f_size_kb} KB)</span>", unsafe_allow_html=True)
                     with fc2:
+                        if f_size_kb > 65536:
+                            st.caption("Available in the local project folder")
+                            continue
                         with open(fpath, "rb") as cur_f:
                             st.download_button(
                                 f"📥 Download {fpath.name}",
                                 data=cur_f,
                                 file_name=fpath.name,
                                 key=f"dl_file_{str(rel_p).replace(os.sep, '_')}",
-                                use_container_width=True,
+                                width="stretch",
                             )
 
     else:

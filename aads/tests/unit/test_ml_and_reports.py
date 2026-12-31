@@ -158,3 +158,16 @@ class TestMLExperimentation:
         assert "Constant_Col" not in X_tr_fe.columns, "Constant_Col should be dropped because nunique() <= 1"
         assert "Constant_Col" in log["dropped_features"]
 
+
+
+def test_nonstandard_labels_survive_failed_candidate(sample_ml_data):
+    x, y, valid, truth = sample_ml_data
+    state = RunState.create(user_objective="Classify")
+    model, name, scores, records = MLExperimentAgent().run(
+        x, y * 2, valid, truth * 2, state,
+        candidate_models=["Unavailable", "LogisticRegression"])
+    assert name == "LogisticRegression" and len(records) == 1
+    assert any(d.action == "candidate_failed" for d in state.decisions)
+    report = EvaluationAgent().run(model, name, valid, truth * 2, state)
+    assert report["metrics"]["f1"] == scores["f1"]
+    assert report["diagnostics"]["labels"] == [0, 2]

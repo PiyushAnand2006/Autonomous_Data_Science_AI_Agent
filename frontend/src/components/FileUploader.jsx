@@ -112,7 +112,7 @@ export function FileUploader({ onFileReady, currentFile }) {
                 ? 'Uploading & validating…'
                 : 'Drop a CSV, Excel or Parquet file'}
             </div>
-            <div className="dropzone-sub">or click to browse · max 500 MB</div>
+            <div className="dropzone-sub">or click to browse · up to 2 GiB</div>
 
             {uploadProgress && (
               <div className="progress-track" style={{ marginTop: 12 }}>
@@ -127,7 +127,7 @@ export function FileUploader({ onFileReady, currentFile }) {
                 Ready on backend: <strong>{currentFile.filename}</strong>
               </span>
               <span className="mono" style={{ fontSize: 11 }}>
-                {currentFile.size ? `${(currentFile.size / 1024).toFixed(1)} KB` : ''}
+                {currentFile.size ? `${(currentFile.size / 1048576).toFixed(2)} MiB` : ''}
               </span>
             </div>
           )}
@@ -136,7 +136,7 @@ export function FileUploader({ onFileReady, currentFile }) {
         <div className="notice notice-sand">
           <Icon name="info" size={16} />
           <span>
-            Sample loaded: <code>sample_churn.csv</code> — 500 rows × 9 features (customer churn, classification).
+            Sample loaded: <code>sample_churn.csv</code> — 500 rows × 9 columns (customer churn, classification).
           </span>
         </div>
       )}

@@ -64,6 +64,11 @@ def main() -> int:
         help="Random seed for reproducibility.",
     )
 
+    parser.add_argument("--engine", choices=["pandas", "polars", "duckdb"], default="pandas")
+    parser.add_argument("--time-column")
+    parser.add_argument("--stream-features", nargs="+", default=[])
+    parser.add_argument("--event-interval", choices=["h", "D"])
+    parser.add_argument("--forecast-horizon", type=int, default=7, help="Future periods up to 4096, 0 for evaluation only")
     args = parser.parse_args()
     data_file = Path(args.data)
 
@@ -83,8 +88,9 @@ def main() -> int:
     print("=" * 70 + "\n")
 
     config = AADSConfig(
-        storage_root=Path(args.storage),
-        random_seed=args.seed,
+        random_seed=args.seed, default_engine=args.engine,
+        stream_features=args.stream_features, event_interval=args.event_interval,
+        time_column=args.time_column, forecast_horizon=args.forecast_horizon,
     )
 
     orchestrator = AADSOrchestrator(config=config, storage_root=args.storage)
@@ -101,7 +107,8 @@ def main() -> int:
         print("=" * 70)
         print(f"Run ID:        {result['run_id']}")
         print(f"Best Model:    {result['best_model_name']}")
-        print(f"Best Metrics:  {result['best_metrics']}")
+        print(f"Validation metrics:  {result['best_metrics']}")
+        print(f"Independent test metrics: {result['test_metrics']}")
         print(f"Artifacts:     {result['total_artifacts']} files generated")
         print(f"Output Folder: {result['run_dir']}")
         print("=" * 70)

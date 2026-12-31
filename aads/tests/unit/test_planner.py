@@ -187,3 +187,9 @@ class TestLLMPlanning:
         # so LLM hallucinated drop MUST be rejected by the safeguard!
         assert "feature_1" not in plan.columns_to_drop
 
+
+
+def test_reject_mistyped_target(sample_profile):
+    state = RunState.create(user_objective="Predict price", target_column="typo")
+    with pytest.raises(ValueError, match="Unknown target"):
+        GoalPlannerAgent().plan(sample_profile, state)

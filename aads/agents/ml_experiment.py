@@ -70,6 +70,7 @@ class MLExperimentAgent:
         candidate_models: Optional[list[str]] = None,
         top_k: Optional[int] = None,
         progress_callback: Optional[Any] = None,
+        forecast_times=None,
     ) -> tuple[Any, str, dict[str, float], list[ExperimentRecord]]:
         """Run ML training experiments across candidate models and select top models.
 
@@ -87,62 +88,48 @@ class MLExperimentAgent:
             Tuple of (best_model, best_model_name, best_metrics, all_experiments).
         """
         task_type = state.task_type or TaskType.CLASSIFICATION
-        if y_train is not None:
-            n_unique = getattr(y_train, "nunique", lambda: len(set(y_train)))()
-            is_float = pd.api.types.is_float_dtype(y_train)
-            is_num = pd.api.types.is_numeric_dtype(y_train)
-
-            # If target is float or numeric with > 20 unique values, it is definitely REGRESSION
-            if is_float or (is_num and (n_unique > 20 or (len(y_train) > 50 and n_unique / len(y_train) > 0.05 and n_unique > 10))):
-                task_type = TaskType.REGRESSION
-                state.task_type = TaskType.REGRESSION
-            elif not is_num or n_unique <= 20:
-                task_type = TaskType.CLASSIFICATION
-                state.task_type = TaskType.CLASSIFICATION
-            else:
-                try:
-                    from sklearn.utils.multiclass import type_of_target
-                    t_type = type_of_target(y_train)
-                    if t_type in ("continuous", "continuous-multioutput"):
-                        task_type = TaskType.REGRESSION
-                        state.task_type = TaskType.REGRESSION
-                except Exception:
-                    pass
-
+        if task_type == TaskType.FORECASTING:
+            task_type = TaskType.REGRESSION
         base_models = candidate_models or get_candidate_models(task_type)
         models_to_run = list(base_models)
 
-        # In AI Mode: inject AI-Tuned Model configurations to push validation accuracy higher
+        # Additional preset candidates for AI runs.
         ai_model_params: dict[str, dict[str, Any]] = {}
+        if state.task_type == TaskType.FORECASTING and self.config.forecast_horizon and candidate_models is None:
+            from aads.tools.ml.forecast import season_length
+            period = season_length(forecast_times) if forecast_times is not None else 1
+            models_to_run.extend(["LastValue", "LocalLevel", "SeasonalMean", "DampedSeasonal", "AutoRidge"])
+            for name in ("SeasonalMean", "DampedSeasonal", "AutoRidge"):
+                ai_model_params[name] = {"period": period}
         if getattr(self.config, "execution_mode", "local") == "ai":
             if task_type == TaskType.CLASSIFICATION:
                 if "LGBMClassifier" in models_to_run:
-                    name = "LGBMClassifier (AI-Tuned)"
+                    name = "LGBMClassifier (Tuned)"
                     models_to_run.append(name)
                     ai_model_params[name] = {"n_estimators": 140, "learning_rate": 0.04, "max_depth": 6, "subsample": 0.85}
                 if "XGBClassifier" in models_to_run:
-                    name = "XGBClassifier (AI-Tuned)"
+                    name = "XGBClassifier (Tuned)"
                     models_to_run.append(name)
                     ai_model_params[name] = {"n_estimators": 140, "learning_rate": 0.04, "max_depth": 6, "subsample": 0.85}
                 if "CatBoostClassifier" in models_to_run:
-                    name = "CatBoostClassifier (AI-Tuned)"
+                    name = "CatBoostClassifier (Tuned)"
                     models_to_run.append(name)
                     ai_model_params[name] = {"n_estimators": 150, "learning_rate": 0.04, "max_depth": 6}
                 if "RandomForestClassifier" in models_to_run:
-                    name = "RandomForestClassifier (AI-Tuned)"
+                    name = "RandomForestClassifier (Tuned)"
                     models_to_run.append(name)
                     ai_model_params[name] = {"n_estimators": 120, "max_depth": 12, "min_samples_split": 4}
             elif task_type == TaskType.REGRESSION:
                 if "LGBMRegressor" in models_to_run:
-                    name = "LGBMRegressor (AI-Tuned)"
+                    name = "LGBMRegressor (Tuned)"
                     models_to_run.append(name)
                     ai_model_params[name] = {"n_estimators": 140, "learning_rate": 0.04, "max_depth": 6, "subsample": 0.85}
                 if "XGBRegressor" in models_to_run:
-                    name = "XGBRegressor (AI-Tuned)"
+                    name = "XGBRegressor (Tuned)"
                     models_to_run.append(name)
                     ai_model_params[name] = {"n_estimators": 140, "learning_rate": 0.04, "max_depth": 6, "subsample": 0.85}
                 if "RandomForestRegressor" in models_to_run:
-                    name = "RandomForestRegressor (AI-Tuned)"
+                    name = "RandomForestRegressor (Tuned)"
                     models_to_run.append(name)
                     ai_model_params[name] = {"n_estimators": 120, "max_depth": 12, "min_samples_split": 4}
 
@@ -160,21 +147,50 @@ class MLExperimentAgent:
         all_experiments: list[ExperimentRecord] = []
         raw_results: list[dict[str, Any]] = []
 
+        from aads.agents.replanning import ReplanningAgent
+        self.calendar_control = None
+        initial_count = len(models_to_run)
         for idx, model_name in enumerate(models_to_run):
             exp_id = f"exp_{state.run_id}_{idx+1:02d}_{_sanitize_model_name_for_filename(model_name)}"
             is_baseline = (idx == 0)
             custom_p = ai_model_params.get(model_name, None)
 
-            fitted_model, metrics, _, train_time = train_and_evaluate_model(
-                model_name=model_name,
-                X_train=X_train,
-                y_train=y_train,
-                X_val=X_eval,
-                y_val=y_eval,
-                task_type=task_type,
-                random_state=state.random_seed,
-                params=custom_p,
-            )
+            try:
+                fitted_model, metrics, _, train_time = train_and_evaluate_model(
+                    model_name=model_name.split(" (depth")[0],
+                    X_train=X_train,
+                    y_train=y_train,
+                    X_val=X_eval,
+                    y_val=y_eval,
+                    task_type=task_type,
+                    random_state=state.random_seed,
+                    params=custom_p,
+                )
+                if forecast_times is not None and self.config.forecast_horizon:
+                    from aads.tools.ml.forecast import HistoryForecaster, rolling_predictions
+                    if isinstance(fitted_model, HistoryForecaster):
+                        import numpy as np
+                        from sklearn.metrics import r2_score
+                        if model_name in ("LastValue", "LocalLevel"):
+                            from aads.tools.ml.forecast import season_length
+
+                            # Calendar candidates precede history models. Select without test outcomes.
+                            calendar = [r for r in raw_results if not isinstance(r["model"], HistoryForecaster)]
+                            if calendar:
+                                self.calendar_control = rank_models(calendar, task_type, top_k=1)[0]
+                                fitted_model.calendar = self.calendar_control["model"]
+                                fitted_model.calendar_ = fitted_model.calendar
+                                fitted_model.horizon = min(self.config.forecast_horizon, season_length(forecast_times))
+                        predicted, _ = rolling_predictions(fitted_model, y_train, X_eval, y_eval, self.config.forecast_horizon)
+                        residual = np.asarray(y_eval).ravel() - predicted
+                        mse = float(np.mean(residual**2))
+                        metrics = dict(rmse=round(mse**.5, 4), mae=round(float(np.abs(residual).mean()), 4),
+                                       r2=round(float(r2_score(y_eval, predicted)), 4), mse=round(mse, 4))
+            except Exception as exc:
+                logger.warning("candidate_failed", model=model_name, error=str(exc))
+                state.add_decision(DecisionRecord(agent="ml_experiment", action="candidate_failed",
+                                                  reason=f"{model_name}: {exc}"))
+                continue
 
             raw_results.append({
                 "model_name": model_name,
@@ -195,14 +211,39 @@ class MLExperimentAgent:
             all_experiments.append(exp_rec)
             state.add_experiment(exp_rec)
 
+            if idx + 1 == initial_count and candidate_models is None:
+                leader = rank_models(raw_results, task_type, top_k=1)[0]
+                decision = ReplanningAgent(self.config).run({"metrics": leader["metrics"]}, state)
+                if not decision["should_stop"]:
+                    base = "RandomForestRegressor" if task_type == TaskType.REGRESSION else "RandomForestClassifier"
+                    for depth in (4, 16):
+                        name = f"{base} (depth {depth})"
+                        ai_model_params[name] = {"n_estimators": 100, "max_depth": depth}
+                        models_to_run.append(name)
             if progress_callback:
                 progress_callback(
                     f"⚡ [ML EXPERIMENT] Training candidate machine learning models and evaluating leaderboard... [{idx+1}/{len(models_to_run)}] ({model_name})"
                 )
 
+        if not raw_results:
+            raise ValueError("All candidates failed. Check labels and available features.")
         # 1. Multi-metric ranking across all candidate models
         ranked_top = rank_models(raw_results, task_type=task_type, top_k=num_top_models)
+        if candidate_models is None and (len(models_to_run) > initial_count or "replanning" not in state.completed_phases):
+            ReplanningAgent(self.config).run({"metrics": ranked_top[0]["metrics"]}, state, current_iteration=2)
         self.top_models = ranked_top
+        if forecast_times is not None and self.config.forecast_horizon:
+            from aads.tools.ml.forecast import HistoryForecaster
+            if self.calendar_control is None:
+                calendar = [r for r in raw_results if not isinstance(r["model"], HistoryForecaster)]
+                if calendar:
+                    self.calendar_control = rank_models(calendar, task_type, top_k=1)[0]
+            for item in ranked_top:
+                model = item["model"]
+                if isinstance(model, HistoryForecaster) and model.calendar is not None:
+                    item["selection_reason"] += (
+                        f" Beyond {model.horizon} steps, fade toward {self.calendar_control['model_name']}."
+                    )
 
         best_model = ranked_top[0]["model"] if ranked_top else None
         best_model_name = ranked_top[0]["model_name"] if ranked_top else ""
@@ -229,6 +270,7 @@ class MLExperimentAgent:
                     filename = f"model_{rank:02d}_{clean_name}.pkl"
                     model_path = models_dir / filename
 
+                    item["filename"] = filename
                     with open(model_path, "wb") as f:
                         pickle.dump(item["model"], f)
 
@@ -244,7 +286,6 @@ class MLExperimentAgent:
                             model=m_name,
                             filename=filename,
                             validation_metrics=item["metrics"],
-                            test_metrics=item["metrics"],
                             training_time=item.get("training_time", 0.0),
                             feature_set="feature_engineered",
                             selection_reason=item["selection_reason"],
@@ -313,7 +354,7 @@ class MLExperimentAgent:
                     description=f"Summary of {len(all_experiments)} model experiments",
                 )
             except Exception as e:
-                logger.warning("ml_experiment_artifact_save_failed", error=str(e))
+                raise RuntimeError("Model export failed") from e
 
         # Log decision
         state.add_decision(
@@ -321,12 +362,12 @@ class MLExperimentAgent:
                 agent="ml_experiment",
                 action="train_and_export_top_models",
                 reason=(
-                    f"Evaluated {len(models_to_run)} candidate models. "
+                    f"Evaluated {len(raw_results)} candidate models. "
                     f"Selected top {len(ranked_top)} models (Rank 1: {best_model_name})."
                 ),
                 approval_mode=state.autonomy_mode,
                 details={
-                    "total_models": len(models_to_run),
+                    "total_models": len(raw_results),
                     "top_models": [
                         {"rank": t["rank"], "model": t["model_name"], "metrics": t["metrics"]}
                         for t in ranked_top

@@ -99,6 +99,11 @@ class PreprocessingAgent:
 
         # Fit adaptive pipeline
         pipeline, X_train_enc, feature_names = build_and_fit_preprocessor(X_train, scale_numeric=True)
+        decisions = {d.agent: d.details for d in state.decisions}
+        if "cleaning" in decisions and "feature_engineering" in decisions:
+            pipeline.cleaning_ = decisions["cleaning"]
+            pipeline.feature_recipe_ = decisions["feature_engineering"]["created_features"]
+            pipeline.input_columns_ = decisions["feature_engineering"]["inputs"]
         X_test_enc = transform_with_preprocessor(pipeline, X_test, feature_names)
 
         X_val_enc = None
@@ -138,7 +143,7 @@ class PreprocessingAgent:
                 ml_dir = self.artifact_manager.get_path("ml_ready_data")
 
                 # Export full ML-ready dataset as CSV and Parquet
-                full_ml_df = pd.concat([X_train_enc, X_test_enc], axis=0).reset_index(drop=True)
+                full_ml_df = pd.concat([X_train_enc, X_val_enc, X_test_enc], axis=0).reset_index(drop=True)
                 ml_csv_path = ml_dir / "ml_ready_dataset.csv"
                 full_ml_df.to_csv(ml_csv_path, index=False)
 
@@ -146,6 +151,8 @@ class PreprocessingAgent:
                 full_ml_df.to_parquet(ml_parquet_path, index=False)
 
                 X_train_enc.to_parquet(ml_dir / "X_train_encoded.parquet", index=False)
+                if X_val_enc is not None:
+                    X_val_enc.to_parquet(ml_dir / "X_val_encoded.parquet", index=False)
                 X_test_enc.to_parquet(ml_dir / "X_test_encoded.parquet", index=False)
 
                 self.artifact_manager.register_artifact(
@@ -159,7 +166,7 @@ class PreprocessingAgent:
                     description=f"ML-ready training partition ({len(feature_names)} features)",
                 )
             except Exception as e:
-                logger.warning("preprocessing_artifact_registration_failed", error=str(e))
+                raise RuntimeError("preprocessing_artifact_registration_failed") from e
 
         logger.info("preprocessing_agent_completed", total_features=len(feature_names))
         return X_train_enc, X_test_enc, X_val_enc, pipeline

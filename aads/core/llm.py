@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 # Registry of supported providers
-_SUPPORTED_PROVIDERS = {"openrouter", "nvidia", "google", "openai", "anthropic", "ollama", "custom"}
+_SUPPORTED_PROVIDERS = {"openrouter", "groq", "nvidia", "google", "openai", "anthropic", "ollama", "custom"}
 
 # Curated models per provider
 DEFAULT_PROVIDER_MODELS: dict[str, list[str]] = {
@@ -159,8 +159,6 @@ class BaseAADSLLM:
         self.api_key = api_key
         self.temperature = temperature
         self.base_url = base_url
-        if self.base_url:
-            validate_endpoint_url(self.base_url)
         self.extra_headers = extra_headers or {}
 
     def _normalize_messages(self, input_data: Any) -> list[dict[str, str]]:
@@ -194,7 +192,7 @@ class OpenAILikeLLM(BaseAADSLLM):
 
     def invoke(self, input_data: Any) -> AADSLLMResponse:
         messages = self._normalize_messages(input_data)
-        raw_key = self.api_key or os.getenv("OPENROUTER_API_KEY") or os.getenv("GROQ_API_KEY") or os.getenv("OPENAI_API_KEY") or os.getenv("AADS_LLM_API_KEY") or "dummy-key"
+        raw_key = self.api_key or "dummy-key"
         api_key = str(raw_key).strip().encode("ascii", "ignore").decode("ascii")
         endpoint = f"{self.base_url.rstrip('/')}/chat/completions" if self.base_url else "https://api.openai.com/v1/chat/completions"
 
@@ -211,7 +209,7 @@ class OpenAILikeLLM(BaseAADSLLM):
             "temperature": self.temperature,
         }
 
-        logger.info("sending_api_request_to_provider", endpoint=endpoint, model=self.model)
+        logger.info("sending_api_request_to_provider", model=self.model)
 
         req = urllib.request.Request(
             endpoint,
@@ -259,7 +257,7 @@ class GoogleGeminiLLM(BaseAADSLLM):
 
         model_name = self.model if self.model.startswith("gemini") else f"gemini-2.0-flash"
         model_name = re.sub(r"[^A-Za-z0-9._-]+", "-", model_name)
-        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+        endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
 
         payload = {
             "contents": contents,
@@ -268,7 +266,7 @@ class GoogleGeminiLLM(BaseAADSLLM):
 
         req = urllib.request.Request(
             endpoint,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
             data=json.dumps(payload).encode("utf-8"),
             method="POST",
         )
@@ -437,11 +435,15 @@ def get_llm(config: "AADSConfig") -> BaseAADSLLM:
     if not raw_model or raw_model.lower() == "default":
         raw_model = DEFAULT_PROVIDER_MODELS.get(provider, [""])[0]
 
+    if provider == "groq":
+        return OpenAILikeLLM(model=raw_model, api_key=config.llm_api_key or os.getenv("GROQ_API_KEY"),
+                             temperature=config.llm_temperature, base_url="https://api.groq.com/openai/v1")
+
     # 1. OpenRouter
     if provider == "openrouter":
         return OpenAILikeLLM(
             model=raw_model or "google/gemini-2.0-flash-001",
-            api_key=config.llm_api_key,
+            api_key=config.llm_api_key or os.getenv("OPENROUTER_API_KEY"),
             temperature=config.llm_temperature,
             base_url="https://openrouter.ai/api/v1",
             extra_headers={

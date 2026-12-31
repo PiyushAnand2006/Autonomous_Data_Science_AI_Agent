@@ -29,6 +29,7 @@ const DEFAULT_PROVIDER_MODELS = {
 const PROVIDER_OPTIONS = [
   { id: 'openrouter', label: 'OpenRouter (Multi-Model)' },
   { id: 'nvidia', label: 'NVIDIA NIM (High Performance)' },
+  { id: 'groq', label: 'Groq' },
   { id: 'google', label: 'Google Gemini' },
   { id: 'openai', label: 'OpenAI' },
   { id: 'anthropic', label: 'Anthropic Claude' },
@@ -51,6 +52,7 @@ export function SettingsDrawer({ isOpen, onClose, onSettingsSaved }) {
     storage_dir: '',
   });
 
+  const [hostedOnly, setHostedOnly] = useState(false);
   const [availableModels, setAvailableModels] = useState([]);
   const [testResult, setTestResult] = useState(null);
   const [testing, setTesting] = useState(false);
@@ -64,6 +66,7 @@ export function SettingsDrawer({ isOpen, onClose, onSettingsSaved }) {
   const loadSettingsData = async () => {
     try {
       const res = await getSettings();
+      setHostedOnly(res.hosted_only);
       const s = res.settings || {};
       const provider = s.selected_provider || 'openrouter';
       const modelsMap = s.provider_models_cache || {};
@@ -75,7 +78,7 @@ export function SettingsDrawer({ isOpen, onClose, onSettingsSaved }) {
 
       // If the backend has no cached list for this provider yet, pull one
       // from /api/fetch-models so the combobox reflects the backend.
-      if (models.length === 0) {
+      if (s.execution_mode === 'ai' && models.length === 0) {
         try {
           const apiKey = s.api_keys?.[provider] || '';
           const baseUrl = provider === 'custom' ? s.custom_base_url : null;
@@ -233,7 +236,7 @@ export function SettingsDrawer({ isOpen, onClose, onSettingsSaved }) {
                   value={settings.selected_provider}
                   onChange={(e) => handleProviderChange(e.target.value)}
                 >
-                  {PROVIDER_OPTIONS.map((p) => (
+                  {PROVIDER_OPTIONS.filter(p => !hostedOnly || !['custom', 'ollama'].includes(p.id)).map((p) => (
                     <option key={p.id} value={p.id}>{p.label}</option>
                   ))}
                 </select>
@@ -357,7 +360,7 @@ export function SettingsDrawer({ isOpen, onClose, onSettingsSaved }) {
             </div>
 
             <div>
-              <label className="field-label" htmlFor="engine">Data processing engine</label>
+              <label className="field-label" htmlFor="engine">Data reader (Excel requires pandas)</label>
               <select
                 id="engine"
                 className="select"
@@ -365,8 +368,8 @@ export function SettingsDrawer({ isOpen, onClose, onSettingsSaved }) {
                 onChange={(e) => setSettings((prev) => ({ ...prev, engine: e.target.value }))}
               >
                 <option value="pandas">Pandas (Standard)</option>
-                <option value="polars">Polars (High Performance)</option>
-                <option value="duckdb">DuckDB (Analytical SQL)</option>
+                <option value="polars">Polars</option>
+                <option value="duckdb">DuckDB</option>
               </select>
             </div>
 

@@ -136,19 +136,22 @@ def _instantiate_model(
     model_name = model_name.replace(" (AI-Tuned)", "").replace(" (Tuned)", "").strip()
 
     # ── Regression Models ─────────────────────────────────────────────────────
+    if model_name in ("LastValue", "LocalLevel", "SeasonalMean", "DampedSeasonal", "AutoRidge"):
+        from aads.tools.ml.forecast import HistoryForecaster
+        return HistoryForecaster(model_name, **p)
     if model_name == "LinearRegression":
         return LinearRegression(**p)
     elif model_name == "Ridge":
         return Ridge(random_state=random_state, **p)
     elif model_name == "Lasso":
-        return Lasso(alpha=p.get("alpha", 0.1), max_iter=1000, random_state=random_state)
+        return Lasso(alpha=p.get("alpha", 0.1), max_iter=10000, random_state=random_state)
     elif model_name == "ElasticNet":
-        return ElasticNet(alpha=p.get("alpha", 0.1), l1_ratio=p.get("l1_ratio", 0.5), max_iter=1000, random_state=random_state)
+        return ElasticNet(alpha=p.get("alpha", 0.1), l1_ratio=p.get("l1_ratio", 0.5), max_iter=10000, random_state=random_state)
     elif model_name == "KNeighborsRegressor":
         return KNeighborsRegressor(
             n_neighbors=p.get("n_neighbors", 5),
             weights=p.get("weights", "distance"),
-            n_jobs=-1,
+            n_jobs=1,
         )
     elif model_name == "DecisionTreeRegressor":
         return DecisionTreeRegressor(
@@ -160,14 +163,14 @@ def _instantiate_model(
             n_estimators=p.get("n_estimators", 80),
             max_depth=p.get("max_depth", 8),
             random_state=random_state,
-            n_jobs=-1,
+            n_jobs=1,
         )
     elif model_name == "ExtraTreesRegressor":
         return ExtraTreesRegressor(
             n_estimators=p.get("n_estimators", 80),
             max_depth=p.get("max_depth", 8),
             random_state=random_state,
-            n_jobs=-1,
+            n_jobs=1,
         )
     elif model_name == "AdaBoostRegressor":
         return AdaBoostRegressor(
@@ -199,7 +202,7 @@ def _instantiate_model(
             learning_rate=p.get("learning_rate", 0.1),
             max_depth=p.get("max_depth", 4),
             random_state=random_state,
-            verbosity=0,
+            n_jobs=1, verbosity=0,
         )
     elif model_name == "LGBMRegressor" and HAS_LIGHTGBM:
         return LGBMRegressor(
@@ -207,7 +210,7 @@ def _instantiate_model(
             learning_rate=p.get("learning_rate", 0.1),
             max_depth=p.get("max_depth", 4),
             random_state=random_state,
-            verbosity=-1,
+            n_jobs=1, verbosity=-1,
         )
     elif model_name == "CatBoostRegressor" and HAS_CATBOOST:
         return CatBoostRegressor(
@@ -215,6 +218,7 @@ def _instantiate_model(
             learning_rate=p.get("learning_rate", 0.1),
             depth=p.get("max_depth", 4),
             random_seed=random_state,
+            allow_writing_files=False, thread_count=1,
             verbose=False,
         )
 
@@ -225,7 +229,7 @@ def _instantiate_model(
         return KNeighborsClassifier(
             n_neighbors=p.get("n_neighbors", 5),
             weights=p.get("weights", "distance"),
-            n_jobs=-1,
+            n_jobs=1,
         )
     elif model_name == "DecisionTreeClassifier":
         return DecisionTreeClassifier(
@@ -237,14 +241,14 @@ def _instantiate_model(
             n_estimators=p.get("n_estimators", 80),
             max_depth=p.get("max_depth", 8),
             random_state=random_state,
-            n_jobs=-1,
+            n_jobs=1,
         )
     elif model_name == "ExtraTreesClassifier":
         return ExtraTreesClassifier(
             n_estimators=p.get("n_estimators", 80),
             max_depth=p.get("max_depth", 8),
             random_state=random_state,
-            n_jobs=-1,
+            n_jobs=1,
         )
     elif model_name == "AdaBoostClassifier":
         return AdaBoostClassifier(
@@ -279,7 +283,7 @@ def _instantiate_model(
             max_depth=p.get("max_depth", 4),
             random_state=random_state,
             eval_metric="logloss",
-            verbosity=0,
+            n_jobs=1, verbosity=0,
         )
     elif model_name == "LGBMClassifier" and HAS_LIGHTGBM:
         return LGBMClassifier(
@@ -287,7 +291,7 @@ def _instantiate_model(
             learning_rate=p.get("learning_rate", 0.1),
             max_depth=p.get("max_depth", 4),
             random_state=random_state,
-            verbosity=-1,
+            n_jobs=1, verbosity=-1,
         )
     elif model_name == "CatBoostClassifier" and HAS_CATBOOST:
         return CatBoostClassifier(
@@ -295,6 +299,7 @@ def _instantiate_model(
             learning_rate=p.get("learning_rate", 0.1),
             depth=p.get("max_depth", 4),
             random_seed=random_state,
+            allow_writing_files=False, thread_count=1,
             verbose=False,
         )
 
@@ -314,15 +319,9 @@ def _instantiate_model(
         return DBSCAN(
             eps=p.get("eps", 0.5),
             min_samples=p.get("min_samples", 5),
-            n_jobs=-1,
+            n_jobs=1,
         )
-    else:
-        # Default fallback
-        if task_type == TaskType.REGRESSION:
-            return RandomForestRegressor(random_state=random_state, n_jobs=-1)
-        elif task_type == TaskType.CLUSTERING:
-            return KMeans(n_clusters=4, random_state=random_state, n_init="auto")
-        return RandomForestClassifier(random_state=random_state, n_jobs=-1)
+    raise ValueError(f"Unknown or unavailable candidate: {model_name}")
 
 
 def get_memory_budget_samples() -> int:
@@ -362,7 +361,7 @@ def train_and_evaluate_model(
 
     # Dynamic RAM Auto-Scaling: Keep Render 512MB safe while unlocking full dataset on local RAM
     max_samples = get_memory_budget_samples()
-    if len(X_train) > max_samples:
+    if len(X_train) > max_samples and model_name not in ("LastValue", "LocalLevel", "SeasonalMean", "DampedSeasonal", "AutoRidge"):
         if isinstance(X_train, pd.DataFrame):
             if y_train is not None and task_type == TaskType.CLASSIFICATION and getattr(y_train, "nunique", lambda: 0)() > 1:
                 try:
@@ -426,29 +425,18 @@ def train_and_evaluate_model(
         # If classification with string/categorical target, encode target to 0..K-1 integers
         le = None
         if task_type == TaskType.CLASSIFICATION and y_tr is not None:
-            is_str_target = (
-                pd.api.types.is_object_dtype(y_tr)
-                or pd.api.types.is_string_dtype(y_tr)
-                or pd.api.types.is_categorical_dtype(y_tr)
-                or model_name in ["XGBClassifier", "LGBMClassifier"]
-            )
-            if is_str_target:
-                le = LabelEncoder()
-                y_tr_fit = le.fit_transform(y_tr)
-                if y_val is not None and len(y_val) > 0:
-                    try:
-                        y_val_fit = le.transform(y_val)
-                    except ValueError:
-                        # Fallback for rare unseen classes in holdout set
-                        all_classes = list(pd.Series(list(y_tr) + list(y_val)).dropna().unique())
-                        le.fit(all_classes)
-                        y_tr_fit = le.transform(y_tr)
-                        y_val_fit = le.transform(y_val)
-                else:
-                    y_val_fit = y_val
-            else:
-                y_tr_fit = y_tr
-                y_val_fit = y_val
+            le = LabelEncoder()
+            y_tr_fit = le.fit_transform(y_tr)
+            y_val_fit = le.transform(y_val)
+            if len(le.classes_) == 2:
+                counts = np.bincount(y_tr_fit)
+                if counts.min() < .1*counts.sum():
+                    # Keep the rare label positive even when it sorts first.
+                    if counts[0] < counts[1]:
+                        le.classes_ = le.classes_[::-1]
+                        y_tr_fit, y_val_fit = 1-y_tr_fit, 1-y_val_fit
+                    if "class_weight" in model.get_params() and not (params or {}).get("class_weight"):
+                        model.set_params(class_weight="balanced")
         else:
             y_tr_fit = y_tr
             y_val_fit = y_val
@@ -458,8 +446,10 @@ def train_and_evaluate_model(
             model.n_neighbors = min(model.n_neighbors, max(1, len(X_tr)))
 
         model.fit(X_tr, y_tr_fit)
+        if le is not None:
+            model.aads_classes_ = le.classes_
         training_time = round(time.perf_counter() - start_time, 4)
-        y_pred = model.predict(X_val)
+        y_pred = np.asarray(model.predict(X_val)).ravel()
         metrics: dict[str, float] = {}
 
         if task_type == TaskType.REGRESSION:
@@ -479,7 +469,7 @@ def train_and_evaluate_model(
             eval_pred = y_pred
 
             acc = float(accuracy_score(eval_target, eval_pred))
-            is_binary = len(np.unique(eval_target)) == 2
+            is_binary = len(le.classes_) == 2
             f1 = float(
                 f1_score(
                     eval_target,
@@ -584,7 +574,6 @@ def rank_models(
     for rank_idx in range(top_n):
         item = dict(sorted_results[rank_idx])
         rank = rank_idx + 1
-        model_name = item["model_name"]
         metrics = item["metrics"]
 
         if task_type == TaskType.REGRESSION:
@@ -595,11 +584,11 @@ def rank_models(
             primary = f"F1={metrics.get('f1', 'N/A')}, Accuracy={metrics.get('accuracy', 'N/A')}"
 
         if rank == 1:
-            reason = f"Rank 1: Best overall validation performance ({primary}) with stable generalization."
+            reason = f"Rank 1: Best overall validation performance ({primary})."
         elif rank == 2:
-            reason = f"Rank 2: Strong runner-up candidate ({primary}) with fast training convergence."
+            reason = f"Rank 2: Strong runner-up candidate ({primary})."
         elif rank == 3:
-            reason = f"Rank 3: Competitive baseline ensemble ({primary}) offering architectural diversity."
+            reason = f"Rank 3: Validation candidate ({primary})."
         else:
             reason = f"Rank {rank}: Solid alternative model architecture ({primary})."
 
@@ -609,3 +598,35 @@ def rank_models(
 
     return ranked_top
 
+
+def cross_validate_winner(rows, state, experiment):
+    """Refit the winning estimator in three training folds using local features."""
+    from sklearn.model_selection import KFold, StratifiedKFold, TimeSeriesSplit
+    from aads.tools.processing.cleaner import clean_dataset
+    from aads.tools.processing.feature_engineer import generate_candidate_features
+    from aads.tools.processing.preprocessor import build_and_fit_preprocessor
+
+    target = state.target_column
+    classification = state.task_type == TaskType.CLASSIFICATION
+    metric = "f1" if classification else "rmse"
+    if len(rows) < 15 or (classification and rows[target].value_counts().min() < 3):
+        return {"skipped": "Insufficient training rows per fold"}
+    if state.task_type == TaskType.FORECASTING:
+        splitter = TimeSeriesSplit(n_splits=3)
+    else:
+        cls = StratifiedKFold if classification else KFold
+        splitter = cls(n_splits=3, shuffle=True, random_state=state.random_seed)
+    scores = []
+    for tr, va in splitter.split(rows, rows[target]):
+        cleaned, _ = clean_dataset(rows, target, train_index=rows.index[tr],
+                                   drop_columns=state.columns_to_drop)
+        x, y = cleaned.drop(columns=target), cleaned[target]
+        train, valid, _ = generate_candidate_features(x.iloc[tr], x.iloc[va])
+        encoder, matrix, _ = build_and_fit_preprocessor(train)
+        _, metrics, _, _ = train_and_evaluate_model(
+            experiment.model_name.split(" (depth")[0], matrix, y.iloc[tr],
+            encoder.transform(valid), y.iloc[va],
+            TaskType.CLASSIFICATION if classification else TaskType.REGRESSION,
+            state.random_seed, experiment.hyperparameters)
+        scores.append(metrics[metric])
+    return {"metric": metric, "folds": scores, "mean": round(float(np.mean(scores)), 4)}

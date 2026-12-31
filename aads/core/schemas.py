@@ -65,6 +65,7 @@ class ExecutionEngine(str, Enum):
     POLARS = "polars"
     DUCKDB = "duckdb"
     DASK = "dask"
+    PYARROW = "pyarrow"
 
 
 # ---------------------------------------------------------------------------

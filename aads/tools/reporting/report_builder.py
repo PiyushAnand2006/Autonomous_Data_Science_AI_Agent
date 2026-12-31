@@ -39,6 +39,20 @@ def build_executive_summary_md(
     memory_mb = f"{state.dataset_meta.memory_mb:.2f} MB" if state.dataset_meta else "N/A"
     engine = state.dataset_meta.execution_engine.value if state.dataset_meta else "pandas"
 
+    quality = next((d.details["overall_score"] for d in state.decisions if d.agent == "data_quality"), "N/A")
+    test_scores = (eval_report or {}).get("metrics", {})
+    forecast_note = eval_report.get("warning", "") if eval_report else ""
+    if eval_report and "baseline_rmse" in eval_report:
+        forecast_note = f"Last-value holdout RMSE {eval_report['baseline_rmse']}. {eval_report.get('warning', '')}"
+        if "forecast" in eval_report:
+            rolling = eval_report["rolling"]
+            forecast_note += (f" Rolling backtest over {rolling['windows']} blocks of up to {rolling['horizon']} steps "
+                              f"scored RMSE {rolling['rmse']} versus last-value RMSE {rolling['baseline_rmse']}.")
+            if "calendar_rmse" in rolling:
+                forecast_note += f" Calendar comparison RMSE {rolling['calendar_rmse']} ({rolling['calendar_model']})."
+                if test_scores["rmse"] > rolling["calendar_rmse"]:
+                    forecast_note += " The calendar model had lower error on the full holdout. Review long-range use."
+            forecast_note += " Future predictions use a separate full-history refit in 08_Reports/future_forecast.csv."
     # 1. Primary Metrics Table
     metrics_table_rows = "\n".join(
         [f"| **{k.upper()}** | `{v}` |" for k, v in best_metrics.items()]
@@ -68,7 +82,7 @@ def build_executive_summary_md(
                 f"### Rank {rank}: `{name}`\n"
                 f"- **Validation Metrics:** {m_metrics_str}\n"
                 f"- **Selection Rationale:** {reason}\n"
-                f"- **Exported File:** `06_Models/model_{rank:02d}_{name.lower().replace('classifier', '_classifier').replace('regressor', '_regressor')}.pkl`\n"
+                f"- **Exported File:** `06_Models/{m.get('filename', 'see model_metadata.json')}`\n"
             )
         top_models_section = "\n".join(top_rows)
     else:
@@ -76,7 +90,7 @@ def build_executive_summary_md(
 
     # 4. Decisions and Audit Log
     decisions_list = "\n".join([
-        f"- **[{d.agent.upper()}]** *{d.action}*: {d.reason}" for d in state.decisions[:12]
+        f"- **[{d.agent.upper()}]** *{d.action}*: {d.reason}" for d in state.decisions
     ])
 
     # 5. AI Synthesis or In-Depth Deterministic Synthesis
@@ -88,9 +102,9 @@ def build_executive_summary_md(
 ---"""
     else:
         narrative_block = f"""## 🌟 Executive Synthesis & Key Takeaways
-- **Performance Summary:** The automated modeling workflow successfully evaluated all candidate architectures and established `{best_model_name}` as the premier solution.
+- **Performance Summary:** The automated modeling workflow compared successful candidates and selected `{best_model_name}` on validation performance.
 - **Data Health:** The dataset was audited and sanitized with leakage-safe partitioning, missing-value imputation, and multi-model benchmarking.
-- **Production Readiness:** Top {len(top_models) if top_models else '3-4'} candidate models and the end-to-end preprocessing pipeline have been validated and serialized for seamless downstream deployment.
+- **Export:** Top {len(top_models) if top_models else '3-4'} candidate models and the end-to-end preprocessing pipeline were serialized. Validate predictions on representative new data before deployment.
 
 ---"""
 
@@ -125,7 +139,7 @@ The automated Data Quality Guard scanned all attributes for missingness, anomali
 
 | Audit Dimension | Status / Metric | Description |
 |---|---|---|
-| **Overall Health Score** | `95.0 / 100` | Automated data hygiene assessment score |
+| **Overall Health Score** | `{quality} / 100` | Automated data hygiene assessment score |
 | **Deduplication** | Verified | Exact duplicate rows identified and eliminated |
 | **Missing Imputation** | Median / Constant | Missing feature values safely imputed without leakage |
 | **Target Integrity** | Verified | Target variable confirmed complete and validated |
@@ -150,8 +164,13 @@ All candidate model architectures were trained and evaluated on identical holdou
 
 ---
 
-## 5. Top Selected Models Deep Dive
-The system evaluated model performance, convergence stability, and complexity trade-offs to select the top candidate models:
+## 5. Top Selected Models Deep Dive\n\nIndependent winner test metrics: {test_scores}
+
+{forecast_note}
+
+Training-fold stability check with fixed column exclusions and local features: {(eval_report or {}).get("training_cross_validation", "Unavailable")}
+
+Models are ranked on validation scores. Only the winner was evaluated on the independent test set.
 
 {top_models_section}
 
@@ -166,7 +185,7 @@ The system evaluated model performance, convergence stability, and complexity tr
 ---
 
 ## 7. Actionable Recommendations & Deployment Roadmap
-1. **Deployment Architecture:** Deploy the Rank 1 model (`{best_model_name}`) bundled with `preprocessing_pipeline.pkl` for batch or real-time inference.
+1. **Deployment Architecture:** Deploy the Rank 1 model (`{best_model_name}`) bundled with `preprocessing_pipeline.pkl` after checking predictions. Use the fitted preprocessor’s transform_raw method on new input rows. For classification, decode integer predictions using the fitted model’s aads_classes_ array.
 2. **Model Ensembling / Fallback:** Retain Rank 2 and Rank 3 models in `06_Models/` as low-latency fallback or ensemble voter candidates.
 3. **Continuous Monitoring:** Track prediction drift and feature distribution shift against the baseline metrics stored in `06_Models/model_metadata.json`.
 4. **Reproducible Notebook:** Review and execute `05_Notebook/autonomous_analysis.ipynb` for complete code provenance and validation.

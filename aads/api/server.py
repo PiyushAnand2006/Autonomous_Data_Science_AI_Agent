@@ -8,11 +8,21 @@ Run via:
 from __future__ import annotations
 
 import asyncio
-import io
+import hashlib
+import secrets
+import re
+import tempfile
+from contextvars import ContextVar
+from fastapi import Request
+from starlette.background import BackgroundTask
+from aads.tools.loaders.registry import LoaderRegistry
 import json
 import math
 import os
-import queue
+import time
+from contextlib import asynccontextmanager
+from aads.api import jobs, accounts
+from pydantic import Field
 import sys
 import threading
 import uuid
@@ -20,7 +30,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -33,44 +43,127 @@ if str(_PROJECT_ROOT) not in sys.path:
 from aads.agents.orchestrator import AADSOrchestrator
 from aads.core.config import AADSConfig
 from aads.core.llm import DEFAULT_PROVIDER_MODELS, list_provider_models, test_llm_connection
-from aads.core.paths import ensure_within, reject_traversal, sanitize_filename
+from aads.core.paths import ensure_within, sanitize_filename
 from aads.core.schemas import AutonomyMode, ExecutionEngine
-from aads.core.settings import (
-    get_stored_api_key,
-    load_user_settings,
-    save_user_settings,
-    set_stored_api_key,
-)
 from aads.scripts.generate_sample_data import generate_churn_dataset
 
 # ──────────────────────────────────────────────────────────────────────────────
 # App & CORS
 # ──────────────────────────────────────────────────────────────────────────────
+def storage():
+    return Path(os.environ.get("AADS_WEB_STORAGE", _PROJECT_ROOT / "storage")).resolve()
+
+
+_keys = {}
+
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.accounts = accounts.configured()
+    root = storage()
+    jobs.initialize(root)
+    stop = threading.Event()
+    thread = threading.Thread(target=jobs.worker, args=(root, execute, _keys, stop), daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        await asyncio.to_thread(thread.join, 2)
+
+
 app = FastAPI(
+    lifespan=lifespan,
     title="AUDAS API",
     description="Autonomous AI Data Scientist (AUDAS) — REST backend",
     version="1.0.0",
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origin_regex=r"^https?://.*",
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+origins = os.getenv("AADS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173").split(",")
+app.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=True,
+                   allow_methods=["GET", "POST", "PUT"], allow_headers=["Content-Type"])
 
-# ──────────────────────────────────────────────────────────────────────────────
-# In-memory run store  (for SSE streaming & result retrieval)
-# ──────────────────────────────────────────────────────────────────────────────
-_runs: Dict[str, Dict[str, Any]] = {}
-# Each run: { "status": "running"|"completed"|"error", "queue": Queue, "result": dict|None, "error": str|None }
+_owner = ContextVar("owner")
+MAX_UPLOAD = 2 * 1024 ** 3
 
 
+@app.middleware("http")
+async def session_scope(request: Request, call_next):
+    origin = request.headers.get("origin")
+    if origin and origin not in origins and origin != str(request.base_url).rstrip("/"):
+        return JSONResponse({"detail": "Origin denied"}, status_code=403)
+    if request.url.path == "/api/upload" and not request.headers.get("content-length", "").isdigit():
+        return JSONResponse({"detail": "Content-Length required"}, status_code=411)
+    if request.url.path == "/api/upload" and int(request.headers["content-length"]) > MAX_UPLOAD + 65536:
+        return JSONResponse({"detail": "Maximum upload is 2 GiB"}, status_code=413)
+    users = app.state.accounts
+    if users:
+        if origin and origin != str(request.base_url).rstrip("/"):
+            return JSONResponse({"detail": "Use the same origin"}, status_code=403)
+        if request.url.scheme != "https":
+            return JSONResponse({"detail": "HTTPS required"}, status_code=403)
+        if request.url.path.startswith("/api/") and request.url.path not in ("/api/health", "/api/login"):
+            token = request.cookies.get("aads_auth", "")
+            user, owner = await asyncio.to_thread(accounts.authenticate, storage(), token, users)
+            if not user:
+                return JSONResponse({"detail": "Login required"}, status_code=401)
+            _owner.set(owner)
+            request.state.user = user
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "private, no-store"
+        return response
+    token = request.cookies.get("aads_session", "")
+    new = not re.fullmatch("[a-f0-9]{64}", token)
+    if new:
+        token = secrets.token_hex(32)
+    _owner.set(hashlib.sha256(token.encode()).hexdigest())
+    response = await call_next(request)
+    if new:
+        secure = request.url.scheme == "https"
+        response.set_cookie("aads_session", token, httponly=True, secure=secure,
+                            samesite="none" if secure else "lax", max_age=86400 * 30)
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+def _home():
+    return storage() / "sessions" / _owner.get()
+
+
+def _dataset(name):
+    if name == "sample_churn.csv":
+        return _PROJECT_ROOT / "data" / name
+    if not re.fullmatch(r"[a-f0-9]{32}\.(csv|xlsx|parquet)", name):
+        raise HTTPException(400, "Invalid dataset ID")
+    path = _home() / "uploads" / name
+    if not path.is_file():
+        raise HTTPException(404, "Upload missing")
+    return path
+
+
 # ──────────────────────────────────────────────────────────────────────────────
-# Request / Response Schemas
-# ──────────────────────────────────────────────────────────────────────────────
+@app.post("/api/login")
+def login(body: accounts.Login, request: Request):
+    return accounts.login(storage(), app.state.accounts, body, request.cookies.get("aads_auth", ""))
+
+
+@app.post("/api/logout")
+def logout(request: Request):
+    with jobs.database(storage()) as db:
+        db.execute("DELETE FROM sessions WHERE digest=?", (accounts.digest(request.cookies.get("aads_auth", "")),))
+    response = JSONResponse({"ok": True})
+    response.delete_cookie("aads_auth")
+    return response
+
+
+@app.get("/api/me")
+def me(request: Request):
+    with jobs.database(storage()) as db:
+        last = db.execute("SELECT id FROM jobs WHERE owner=? AND status!='error' ORDER BY updated DESC LIMIT 1",
+                          (_owner.get(),)).fetchone()
+    return {"user": getattr(request.state, "user", None), "last_run": last["id"] if last else None}
+
+
 class PipelineRequest(BaseModel):
     data_path: str
     user_objective: str
@@ -78,7 +171,11 @@ class PipelineRequest(BaseModel):
     execution_mode: str = "local"
     autonomy: str = "fully_autonomous"
     engine: str = "pandas"
-    random_seed: int = 42
+    random_seed: int = Field(default=42, ge=0, le=4294967295)
+    stream_features: list[str] = Field(default_factory=list, max_length=32)
+    event_interval: Optional[str] = None
+    forecast_horizon: int = Field(default=7, ge=0, le=4096)
+    time_column: Optional[str] = None
     storage_dir: str = ""
     # AI-mode fields
     llm_provider: str = "openrouter"
@@ -101,15 +198,6 @@ class FetchModelsRequest(BaseModel):
     base_url: Optional[str] = None
 
 
-class SettingsUpdate(BaseModel):
-    settings: Dict[str, Any]
-
-
-class ApiKeyUpdate(BaseModel):
-    provider: str
-    key: str
-
-
 # ──────────────────────────────────────────────────────────────────────────────
 # Endpoints: Health
 # ──────────────────────────────────────────────────────────────────────────────
@@ -123,22 +211,34 @@ def health():
 # ──────────────────────────────────────────────────────────────────────────────
 @app.post("/api/upload")
 def upload_file(file: UploadFile = File(...)):
-    temp_dir = _PROJECT_ROOT / "storage" / "temp_uploads"
+    temp_dir = _home() / "uploads"
     temp_dir.mkdir(parents=True, exist_ok=True)
     original_name = sanitize_filename(file.filename or "uploaded_dataset")
     # Store under a server-generated name so no user text reaches the
     # filesystem path; the original name is echoed back for display only.
-    clean_filename = f"{uuid.uuid4().hex}{Path(original_name).suffix}"
+    suffix = Path(original_name).suffix.lower()
+    if suffix not in (".csv", ".xlsx", ".parquet"):
+        raise HTTPException(400, "Expected CSV, XLSX or Parquet")
+    if file.size is None or file.size > MAX_UPLOAD:
+        raise HTTPException(413, "Maximum upload is 2 GiB")
+    clean_filename = f"{uuid.uuid4().hex}{suffix}"
     dest = ensure_within(temp_dir, temp_dir / clean_filename)
     
     import shutil
-    with open(dest, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-        
+    if shutil.disk_usage(temp_dir).free < file.size * 2 + 64 * 1024**2:
+        raise HTTPException(507, "Insufficient space for upload and run snapshot")
+    try:
+        with open(dest, "xb") as buffer:
+            shutil.copyfileobj(file.file, buffer, length=1024**2)
+        with jobs.database(storage()) as db:
+            db.execute("INSERT INTO uploads VALUES (?,?,?)", (_owner.get(), clean_filename, time.time()))
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
     size_bytes = dest.stat().st_size
     return {
         "filename": original_name,
-        "path": str(dest.resolve()),
+        "path": clean_filename,
         "size_bytes": size_bytes,
     }
 
@@ -153,109 +253,79 @@ def create_sample_data():
     data_path = sample_dir / "sample_churn.csv"
     if not data_path.exists():
         generate_churn_dataset(data_path, n_samples=500)
-    return {"path": str(data_path), "filename": "sample_churn.csv", "rows": 500, "features": 9}
+    return {"path": data_path.name, "filename": "sample_churn.csv", "rows": 500, "features": 9}
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Endpoints: Pipeline — Launch
 # ──────────────────────────────────────────────────────────────────────────────
-def _run_pipeline_thread(run_id: str, req: PipelineRequest):
-    """Execute the pipeline in a background thread, posting updates to the SSE queue."""
-    run_data = _runs[run_id]
-    msg_queue: queue.Queue = run_data["queue"]
+def execute(root, owner, run_id, payload, key, stop):
+    _owner.set(owner)
+    req = key if key is not None else PipelineRequest(**payload)
+    req.data_path = str(_dataset(req.data_path))
 
-    def _on_progress(message: str):
-        msg_queue.put({"type": "progress", "message": message})
+    def _on_progress(message):
+        jobs.update(root, run_id, "running", message)
 
-    try:
-        autonomy_map = {
-            "fully_autonomous": AutonomyMode.FULLY_AUTONOMOUS,
-            "semi_autonomous": AutonomyMode.SEMI_AUTONOMOUS,
-            "manual_approval": AutonomyMode.MANUAL_APPROVAL,
-        }
-        engine_map = {
-            "pandas": ExecutionEngine.PANDAS,
-            "polars": ExecutionEngine.POLARS,
-            "duckdb": ExecutionEngine.DUCKDB,
-        }
+    def _approve(message):
+        return jobs.checkpoint(root, owner, run_id, message, stop)
 
-        cfg_kwargs: Dict[str, Any] = {
-            "execution_mode": req.execution_mode,
-            "random_seed": req.random_seed,
-            "default_engine": engine_map.get(req.engine, ExecutionEngine.PANDAS),
-            "top_models_count": 4,
-        }
-        if req.storage_dir and req.storage_dir.strip():
-            cfg_kwargs["storage_dir"] = reject_traversal(
-                req.storage_dir.strip(), field="storage_dir"
-            )
-        if req.execution_mode == "ai":
-            cfg_kwargs["llm_provider"] = req.llm_provider
-            cfg_kwargs["llm_model"] = req.llm_model
-            if req.llm_api_key and req.llm_api_key.strip():
-                cfg_kwargs["llm_api_key"] = req.llm_api_key.strip()
-            if req.custom_base_url and req.custom_base_url.strip():
-                cfg_kwargs["custom_base_url"] = req.custom_base_url.strip()
-            if req.custom_provider_name and req.custom_provider_name.strip():
-                cfg_kwargs["custom_provider_name"] = req.custom_provider_name.strip()
+    autonomy_map = {
+        "fully_autonomous": AutonomyMode.FULLY_AUTONOMOUS,
+        "semi_autonomous": AutonomyMode.SEMI_AUTONOMOUS,
+        "manual_approval": AutonomyMode.MANUAL_APPROVAL,
+    }
+    engine_map = {
+        "pandas": ExecutionEngine.PANDAS,
+        "polars": ExecutionEngine.POLARS,
+        "duckdb": ExecutionEngine.DUCKDB,
+    }
 
-        config = AADSConfig(**cfg_kwargs)
-        orchestrator = AADSOrchestrator(config=config, storage_root=config.storage_root)
+    cfg_kwargs: Dict[str, Any] = {
+        "execution_mode": req.execution_mode,
+        "random_seed": req.random_seed,
+        "stream_features": req.stream_features, "event_interval": req.event_interval,
+        "forecast_horizon": req.forecast_horizon, "time_column": req.time_column,
+        "default_engine": engine_map.get(req.engine, ExecutionEngine.PANDAS),
+        "top_models_count": 4,
+    }
+    cfg_kwargs["storage_dir"] = str(_home() / "runs")
+    if req.execution_mode == "ai":
+        cfg_kwargs["llm_provider"] = req.llm_provider
+        cfg_kwargs["llm_model"] = req.llm_model
+        cfg_kwargs["llm_api_key"] = None
+        if req.llm_api_key and req.llm_api_key.strip():
+            cfg_kwargs["llm_api_key"] = req.llm_api_key.strip()
+        if req.custom_base_url and req.custom_base_url.strip():
+            cfg_kwargs["custom_base_url"] = req.custom_base_url.strip()
+        if req.custom_provider_name and req.custom_provider_name.strip():
+            cfg_kwargs["custom_provider_name"] = req.custom_provider_name.strip()
 
-        result = orchestrator.run_pipeline(
-            data_path=req.data_path,
-            user_objective=req.user_objective,
-            target_column=req.target_column if req.target_column and req.target_column.strip() else None,
-            autonomy_mode=autonomy_map.get(req.autonomy, AutonomyMode.FULLY_AUTONOMOUS),
-            progress_callback=_on_progress,
-        )
+    config = AADSConfig(**cfg_kwargs)
+    orchestrator = AADSOrchestrator(config=config, storage_root=config.storage_root)
 
-        serialized = _serialize_result(result)
-        run_data["result"] = serialized
-        run_data["status"] = "completed"
-        if serialized.get("run_id") and serialized["run_id"] != run_id:
-            _runs[serialized["run_id"]] = run_data
-        msg_queue.put({"type": "complete", "message": "Pipeline completed successfully!"})
+    result = orchestrator.run_pipeline(
+        run_id=run_id,
+        data_path=req.data_path,
+        user_objective=req.user_objective,
+        target_column=req.target_column if req.target_column and req.target_column.strip() else None,
+        autonomy_mode=autonomy_map.get(req.autonomy, AutonomyMode.FULLY_AUTONOMOUS),
+        progress_callback=_on_progress,
+        approval_callback=_approve,
+    )
 
-    except Exception as e:
-        run_data["status"] = "error"
-        run_data["error"] = str(e)
-        msg_queue.put({"type": "error", "message": str(e)})
+    serialized = _serialize_result(result)
+    result_path = Path(result["run_dir"]) / "10_Metadata/result.json"
+    temp = result_path.with_suffix(".tmp")
+    temp.write_text(json.dumps(serialized, allow_nan=False), encoding="utf8")
+    temp.replace(result_path)
 
 
 def _find_run_dir(run_id: str) -> Optional[Path]:
-    """Find run directory by API ID, orchestrator hex ID, or on disk in storage/runs/."""
-    # 1. Check in-memory _runs
-    if run_id in _runs:
-        res = _runs[run_id].get("result")
-        if res and res.get("run_dir"):
-            p = Path(res["run_dir"])
-            if p.exists():
-                return p
-
-    # 2. Check if any run in _runs has this internal run_id
-    for r_key, r_data in _runs.items():
-        res = r_data.get("result")
-        if res and (res.get("run_id") == run_id or r_key == run_id):
-            if res.get("run_dir"):
-                p = Path(res["run_dir"])
-                if p.exists():
-                    return p
-
-    # 3. Check storage/runs/ directory directly on disk
-    storage_root = Path("storage/runs")
-    if storage_root.exists():
-        direct = storage_root / run_id
-        if direct.exists():
-            return direct
-        gen_direct = storage_root / f"Generated_Project_{run_id}"
-        if gen_direct.exists():
-            return gen_direct
-        for folder in storage_root.iterdir():
-            if folder.is_dir() and run_id in folder.name:
-                return folder
-
-    return None
+    if not re.fullmatch("run_[0-9a-f]{32}", run_id):
+        return None
+    folder = _home() / "runs" / f"Generated_Project_{run_id}"
+    return folder if (folder / "10_Metadata/result.json").is_file() else None
 
 
 def sanitize_json(obj: Any) -> Any:
@@ -312,56 +382,30 @@ def _serialize_result(result: Dict[str, Any]) -> Dict[str, Any]:
     run_dir = Path(run_dir_str) if run_dir_str else None
     models_dir = run_dir / "06_Models" if run_dir and run_dir.exists() else None
 
-    top_models_raw = result.get("top_models", [])
-    top_models = []
-    for tm in top_models_raw:
-        m_dict = {}
-        if isinstance(tm, dict):
-            m_dict = sanitize_json(tm)
-        elif hasattr(tm, "model_dump"):
-            m_dict = sanitize_json(tm.model_dump())
-        elif hasattr(tm, "dict"):
-            m_dict = sanitize_json(tm.dict())
-        else:
-            m_dict = sanitize_json(tm)
-
-        rank = m_dict.get("rank", 1)
-        matched_file = None
-        if models_dir and models_dir.exists():
-            for f in models_dir.glob(f"model_{rank:02d}_*.pkl"):
-                matched_file = f.name
-                break
-        if not matched_file:
-            clean_slug = str(m_dict.get("model_name", "model")).lower().replace("classifier", "_classifier").replace("regressor", "_regressor")
-            matched_file = f"model_{rank:02d}_{clean_slug}.pkl"
-
-        m_dict["filename"] = matched_file
-        m_dict["download_url"] = f"/api/pipeline/{result.get('run_id')}/models/{rank}/download"
-        top_models.append(m_dict)
-
+    top_models = [{k: v for k, v in model.items() if k != "model"}
+                  for model in result["top_models"]]
     state = result.get("state")
     dq = result.get("data_quality_report")
     if dq is None and state is not None:
         dq = getattr(state, "data_quality_report", None)
 
-    dq_score = None
-    if dq is not None:
-        if isinstance(dq, dict):
-            dq_score = dq.get("overall_score") or dq.get("score")
-        elif hasattr(dq, "overall_score"):
-            dq_score = dq.overall_score
-    if dq_score is None:
-        dq_score = result.get("data_quality_score") or 95.0
-
+    dq_score = dq.overall_score
     serialized = {
         "run_id": str(result.get("run_id") or ""),
-        "run_dir": run_dir_str,
+        "test_metrics": result["test_metrics"],
+        "forecast": result.get("forecast"),
+        "rolling": result.get("rolling"),
+        "baseline_rmse": result.get("baseline_rmse"),
+        "warning": result.get("warning"),
+        "selection_metric": result["selection_metric"],
         "best_model_name": str(result.get("best_model_name") or ""),
         "best_metrics": sanitize_json(result.get("best_metrics", {})),
         "top_models": top_models,
         "total_artifacts": int(result.get("total_artifacts", 0)),
         "executive_summary": str(result.get("executive_summary") or ""),
-        "data_quality_score": float(dq_score) if dq_score is not None else 95.0,
+        "data_quality_score": float(dq_score),
+        "quality_label": result.get("quality_label", "Data Health Score"),
+        "scan_summary": getattr(state, "scan_summary", {}),
         "task_type": None,
     }
 
@@ -376,305 +420,119 @@ def _serialize_result(result: Dict[str, Any]) -> Dict[str, Any]:
     if eda is not None:
         serialized["eda_findings"] = sanitize_json(eda)
 
-    # Load all evaluated candidates from model_comparison.json or experiment_results.csv
-    all_candidates = []
-    if run_dir and run_dir.exists():
-        comp_json = run_dir / "06_Models" / "model_comparison.json"
-        exp_csv = run_dir / "09_Experiments" / "experiment_results.csv"
-        if comp_json.exists():
-            try:
-                raw_cands = json.loads(comp_json.read_text(encoding="utf-8"))
-                if isinstance(raw_cands, list):
-                    for idx, c in enumerate(raw_cands):
-                        m_name = c.get("model") or c.get("model_name") or "Model"
-                        all_candidates.append({
-                            "rank": c.get("rank", idx + 1),
-                            "model": m_name,
-                            "training_time": c.get("training_time_seconds") or c.get("training_time", 0.0),
-                            "accuracy": c.get("accuracy"),
-                            "f1": c.get("f1"),
-                            "precision": c.get("precision"),
-                            "recall": c.get("recall"),
-                            "roc_auc": c.get("roc_auc"),
-                            "rmse": c.get("rmse"),
-                            "mae": c.get("mae"),
-                            "r2": c.get("r2"),
-                            "silhouette": c.get("silhouette"),
-                        })
-            except Exception:
-                pass
-        elif exp_csv.exists():
-            try:
-                import csv
-                with open(exp_csv, mode="r", encoding="utf-8") as f:
-                    reader = csv.DictReader(f)
-                    for idx, row in enumerate(reader):
-                        all_candidates.append({
-                            "rank": idx + 1,
-                            "model": row.get("model", "Model"),
-                            "training_time": float(row.get("training_time", 0.0)) if row.get("training_time") else 0.0,
-                            "accuracy": float(row["accuracy"]) if row.get("accuracy") else None,
-                            "f1": float(row["f1"]) if row.get("f1") else None,
-                            "precision": float(row["precision"]) if row.get("precision") else None,
-                            "recall": float(row["recall"]) if row.get("recall") else None,
-                            "roc_auc": float(row["roc_auc"]) if row.get("roc_auc") and row["roc_auc"] != "None" else None,
-                        })
-            except Exception:
-                pass
-
-    # Sort all candidates by primary performance metrics
-    def _cand_sort_key(c):
-        # Prefer F1 descending
-        f1_val = c.get("f1") if c.get("f1") is not None else -999.0
-        acc_val = c.get("accuracy") if c.get("accuracy") is not None else -999.0
-        roc_val = c.get("roc_auc") if c.get("roc_auc") is not None else -999.0
-        rmse_val = c.get("rmse") if c.get("rmse") is not None else 999999.0
-        r2_val = c.get("r2") if c.get("r2") is not None else -999.0
-        return (-f1_val, -acc_val, -roc_val, rmse_val, -r2_val)
-
-    if all_candidates:
-        all_candidates.sort(key=_cand_sort_key)
-        for i, c in enumerate(all_candidates):
-            c["rank"] = i + 1
-
-    serialized["all_candidates"] = all_candidates
-
+    rows = json.loads((models_dir / "model_comparison.json").read_text(encoding="utf8")) if top_models else []
+    for row in rows:
+        row["training_time"] = row.pop("training_time_seconds")
+    serialized["all_candidates"] = rows
     return sanitize_json(serialized)
 
 
 @app.post("/api/pipeline/run")
 def launch_pipeline(req: PipelineRequest):
-    run_id = f"run_{uuid.uuid4().hex[:8]}"
-    _runs[run_id] = {
-        "status": "running",
-        "queue": queue.Queue(),
-        "result": None,
-        "error": None,
-    }
+    if req.storage_dir or req.engine not in ("pandas", "polars", "duckdb"):
+        raise HTTPException(400, "Invalid engine or storage override")
+    if req.execution_mode not in ("local", "ai") or req.autonomy not in ("fully_autonomous", "semi_autonomous", "manual_approval"):
+        raise HTTPException(400, "Invalid run mode")
+    if req.execution_mode == "ai" and req.llm_provider not in ("ollama", "custom") and not (req.llm_api_key or "").strip():
+        raise HTTPException(400, "Enter a provider key for this session")
+    if req.execution_mode == "local":
+        req.custom_base_url = req.custom_provider_name = None
+    elif app.state.accounts and (req.llm_provider not in DEFAULT_PROVIDER_MODELS or req.llm_provider in ("ollama", "custom")):
+        raise HTTPException(400, "Choose a hosted provider")
+    source = _dataset(req.data_path)
+    if req.event_interval or req.stream_features:
+        if req.execution_mode != "local" or source.suffix == ".xlsx":
+            raise HTTPException(400, "Streaming requires local mode and CSV or Parquet")
+        if req.event_interval and (req.event_interval not in ("h", "D") or not req.time_column or req.stream_features):
+            raise HTTPException(400, "Choose a time column and hourly or daily event counts")
+        if req.stream_features and not req.target_column:
+            raise HTTPException(400, "Provide a numeric regression target")
+    if source.suffix == ".xlsx" and req.engine != "pandas":
+        raise HTTPException(400, "Excel requires pandas")
+    run_id = f"run_{uuid.uuid4().hex}"
+    ai = req.execution_mode == "ai"
+    payload = ({"execution_mode": "ai", "data_path": req.data_path} if ai
+               else req.model_dump(exclude={"llm_api_key", "llm_provider", "llm_model"}))
+    try:
+        jobs.submit(storage(), _owner.get(), run_id, payload, _keys, req if ai else None)
+    except OverflowError as exc:
+        raise HTTPException(429, str(exc)) from exc
+    return {"run_id": run_id, "status": "queued"}
 
-    thread = threading.Thread(
-        target=_run_pipeline_thread,
-        args=(run_id, req),
-        daemon=True,
-    )
-    thread.start()
 
-    return {"run_id": run_id, "status": "running"}
+@app.post("/api/pipeline/{run_id}/approval")
+def approve(run_id: str, accepted: bool):
+    if not jobs.get(storage(), _owner.get(), run_id):
+        raise HTTPException(404, "Unknown run")
+    with jobs.database(storage()) as db:
+        changed = db.execute("UPDATE jobs SET decision=? WHERE id=? AND owner=? AND status='waiting' AND decision IS NULL",
+                             (accepted, run_id, _owner.get())).rowcount
+    if not changed:
+        raise HTTPException(409, "No pending checkpoint")
+    return {"accepted": accepted}
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Endpoints: Pipeline — SSE Stream
-# ──────────────────────────────────────────────────────────────────────────────
 @app.get("/api/pipeline/{run_id}/stream")
-async def pipeline_stream(run_id: str):
-    if run_id not in _runs:
-        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
-
-    run_data = _runs[run_id]
-    msg_queue: queue.Queue = run_data["queue"]
+def pipeline_stream(run_id: str):
+    root, owner = storage(), _owner.get()
+    if not jobs.get(root, owner, run_id):
+        raise HTTPException(404, "Unknown run")
 
     async def event_generator():
-        idle_ticks = 0
+        last = None
         while True:
-            try:
-                msg = msg_queue.get_nowait()
+            row = await asyncio.to_thread(jobs.get, root, owner, run_id)
+            if not row:
+                return
+            kind = {"completed": "complete", "error": "error", "waiting": "approval"}.get(row["status"], "progress")
+            if row["updated"] != last:
+                msg = {"type": kind, "message": row["message"]}
                 yield f"data: {json.dumps(msg)}\n\n"
-                idle_ticks = 0
-                if msg.get("type") in ("complete", "error"):
+                last = row["updated"]
+                if kind in ("complete", "error"):
                     return
-            except queue.Empty:
-                # Check if run already finished
-                if run_data["status"] in ("completed", "error") and msg_queue.empty():
-                    final = {
-                        "type": run_data["status"],
-                        "message": run_data.get("error", "Pipeline completed."),
-                    }
-                    yield f"data: {json.dumps(final)}\n\n"
-                    return
-                await asyncio.sleep(0.4)
-                idle_ticks += 1
-                if idle_ticks >= 5: # Every 2 seconds of idle, send keep-alive comment
-                    yield ": ping\n\n"
-                    idle_ticks = 0
+            else:
+                yield ": ping\n\n"
+            await asyncio.sleep(.5)
 
-    return StreamingResponse(
-        event_generator(),
-        media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return StreamingResponse(event_generator(), media_type="text/event-stream",
+                             headers={"X-Accel-Buffering": "no"})
 
 
 @app.get("/api/pipeline/runs")
 def list_all_pipeline_runs():
     runs = []
-    seen = set()
-
-    # 1. In-memory completed runs
-    for r_id, r_data in reversed(list(_runs.items())):
-        res = r_data.get("result")
-        if res and res.get("run_id") and res["run_id"] not in seen:
-            seen.add(res["run_id"])
-            runs.append({
-                "run_id": res["run_id"],
-                "best_model": res.get("best_model_name", "Model"),
-                "artifacts_count": res.get("total_artifacts", 0),
-                "status": r_data.get("status", "completed"),
-            })
-
-    # 2. Disk storage/runs
-    storage_root = Path("storage/runs")
-    if storage_root.exists():
-        for d in sorted(storage_root.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-            if d.is_dir():
-                clean_id = d.name.replace("Generated_Project_", "")
-                if clean_id not in seen:
-                    seen.add(clean_id)
-                    runs.append({
-                        "run_id": clean_id,
-                        "best_model": "Evaluated Models",
-                        "artifacts_count": len(list(d.rglob("*"))),
-                        "status": "completed",
-                    })
-
+    files = (_home() / "runs").glob("Generated_Project_*/10_Metadata/result.json")
+    for file in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True):
+        try:
+            result = json.loads(file.read_text(encoding="utf8"))
+        except FileNotFoundError:
+            continue
+        runs.append({"run_id": result["run_id"], "best_model": result["best_model_name"],
+                     "artifacts_count": result["total_artifacts"], "status": "completed"})
     return {"runs": runs}
 
 
 @app.get("/api/pipeline/latest")
 def get_latest_pipeline_result():
-    # Check completed runs in memory first (in reverse order)
-    for r_key in reversed(list(_runs.keys())):
-        r_data = _runs[r_key]
-        if r_data.get("status") == "completed" and r_data.get("result"):
-            return JSONResponse(content=sanitize_json({
-                "status": "completed",
-                "result": r_data["result"],
-                "run_id": r_data["result"].get("run_id"),
-            }))
-
-    # Fallback to finding the newest directory in storage/runs
-    storage_root = Path("storage/runs")
-    if storage_root.exists():
-        dirs = [d for d in storage_root.iterdir() if d.is_dir()]
-        dirs.sort(key=lambda d: d.stat().st_mtime, reverse=True)
-        if dirs:
-            latest_dir = dirs[0]
-            run_id = latest_dir.name.replace("Generated_Project_", "")
-            
-            # Read executive summary if available
-            report_file = latest_dir / "08_Reports" / "executive_summary.md"
-            summary_text = report_file.read_text(encoding="utf-8") if report_file.exists() else ""
-            
-            # Read model comparison if available
-            comp_file = latest_dir / "06_Models" / "model_comparison.json"
-            top_models = []
-            best_model_name = "Model"
-            best_metrics = {}
-            if comp_file.exists():
-                try:
-                    comp_data = json.loads(comp_file.read_text(encoding="utf-8"))
-                    if isinstance(comp_data, list) and comp_data:
-                        for idx, m in enumerate(comp_data[:4]):
-                            r = idx + 1
-                            m_name = m.get("model") or m.get("model_name", "Model")
-                            top_models.append({
-                                "rank": r,
-                                "model_name": m_name,
-                                "metrics": {k: v for k, v in m.items() if k not in ("model", "model_name", "training_time_seconds", "training_time", "is_best", "experiment_id")},
-                                "training_time": m.get("training_time_seconds") or m.get("training_time", 0.0),
-                                "selection_reason": "Evaluated candidate model.",
-                                "filename": f"model_{r:02d}_{m_name.lower().replace('classifier', '_classifier')}.pkl",
-                                "download_url": f"/api/pipeline/{run_id}/models/{r}/download",
-                            })
-                        best_model_name = top_models[0]["model_name"]
-                        best_metrics = top_models[0]["metrics"]
-                except Exception:
-                    pass
-
-            result_obj = {
-                "run_id": run_id,
-                "run_dir": str(latest_dir),
-                "best_model_name": best_model_name,
-                "best_metrics": best_metrics,
-                "top_models": top_models,
-                "total_artifacts": len(list(latest_dir.rglob("*"))),
-                "executive_summary": summary_text,
-                "data_quality_score": 98,
-            }
-            return JSONResponse(content=sanitize_json({
-                "status": "completed",
-                "result": result_obj,
-                "run_id": run_id,
-            }))
-
-    return JSONResponse(content={"status": "idle", "result": None})
+    runs = list_all_pipeline_runs()["runs"]
+    return get_pipeline_result(runs[0]["run_id"]) if runs else {"status": "idle", "result": None}
 
 
 @app.get("/api/pipeline/{run_id}/result")
 def get_pipeline_result(run_id: str):
-    if run_id in _runs:
-        run_data = _runs[run_id]
-        return JSONResponse(content=sanitize_json({
-            "status": run_data["status"],
-            "result": run_data.get("result"),
-            "error": run_data.get("error"),
-        }))
-
-    # Fallback to searching disk
-    run_dir = _find_run_dir(run_id)
-    if run_dir and run_dir.exists():
-        report_file = run_dir / "08_Reports" / "executive_summary.md"
-        summary_text = report_file.read_text(encoding="utf-8") if report_file.exists() else ""
-        comp_file = run_dir / "06_Models" / "model_comparison.json"
-        top_models = []
-        best_model_name = "Model"
-        best_metrics = {}
-        if comp_file.exists():
-            try:
-                comp_data = json.loads(comp_file.read_text(encoding="utf-8"))
-                if isinstance(comp_data, list) and comp_data:
-                    for idx, m in enumerate(comp_data[:4]):
-                        r = idx + 1
-                        m_name = m.get("model") or m.get("model_name", "Model")
-                        top_models.append({
-                            "rank": r,
-                            "model_name": m_name,
-                            "metrics": {k: v for k, v in m.items() if k not in ("model", "model_name", "training_time_seconds", "training_time", "is_best", "experiment_id")},
-                            "training_time": m.get("training_time_seconds") or m.get("training_time", 0.0),
-                            "selection_reason": "Evaluated candidate model.",
-                            "filename": f"model_{r:02d}_{m_name.lower().replace('classifier', '_classifier')}.pkl",
-                            "download_url": f"/api/pipeline/{run_id}/models/{r}/download",
-                        })
-                    best_model_name = top_models[0]["model_name"]
-                    best_metrics = top_models[0]["metrics"]
-            except Exception:
-                pass
-
-        result_obj = {
-            "run_id": run_id,
-            "run_dir": str(run_dir),
-            "best_model_name": best_model_name,
-            "best_metrics": best_metrics,
-            "top_models": top_models,
-            "total_artifacts": len(list(run_dir.rglob("*"))),
-            "executive_summary": summary_text,
-            "data_quality_score": 98,
-        }
-        return JSONResponse(content=sanitize_json({
-            "status": "completed",
-            "result": result_obj,
-            "error": None,
-        }))
-
-    raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+    entry = jobs.get(storage(), _owner.get(), run_id)
+    if entry and entry["status"] != "completed":
+        return {"status": entry["status"], "result": None,
+                "error": entry["message"] if entry["status"] == "error" else None,
+                "checkpoint": entry["message"] if entry["status"] == "waiting" else None}
+    folder = _find_run_dir(run_id)
+    if not folder:
+        raise HTTPException(404, "Run unavailable")
+    result = json.loads((folder / "10_Metadata/result.json").read_text(encoding="utf8"))
+    return JSONResponse({"status": "completed", "result": result, "error": None})
 
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Endpoints: Pipeline — File Listing & Downloads
-# ──────────────────────────────────────────────────────────────────────────────
 @app.get("/api/pipeline/{run_id}/files")
 def list_pipeline_files(run_id: str):
     run_dir = _find_run_dir(run_id)
@@ -711,7 +569,7 @@ def list_pipeline_files(run_id: str):
                 "size_kb": round(p.stat().st_size / 1024, 2),
             })
 
-    return {"run_dir": str(run_dir), "folders": folders}
+    return {"folders": folders}
 
 
 @app.get("/api/pipeline/{run_id}/files/{file_path:path}")
@@ -720,35 +578,9 @@ def download_pipeline_file(run_id: str, file_path: str, download: bool = True):
     if not run_dir or not run_dir.exists():
         raise HTTPException(status_code=404, detail=f"Run directory for {run_id} not found")
 
-    full_path = run_dir / file_path
-    
-    # On-demand generation for .pdf and .docx if .md exists
-    if not full_path.exists():
-        file_name = Path(file_path).name.lower()
-        if file_name in ["executive_summary.pdf", "executive_summary.docx"]:
-            md_path = run_dir / "08_Reports" / "executive_summary.md"
-            if not md_path.exists():
-                matched_md = list(run_dir.rglob("executive_summary.md"))
-                if matched_md:
-                    md_path = matched_md[0]
-            if md_path.exists():
-                from aads.tools.reporting.export_formats import export_markdown_to_docx, export_markdown_to_pdf
-                target_out = (run_dir / "08_Reports" / file_name)
-                target_out.parent.mkdir(parents=True, exist_ok=True)
-                md_text = md_path.read_text(encoding="utf-8")
-                if file_name.endswith(".pdf"):
-                    export_markdown_to_pdf(md_text, target_out)
-                else:
-                    export_markdown_to_docx(md_text, target_out)
-                full_path = target_out
-
-    if not full_path.exists() or not full_path.is_file():
-        # Try matching by filename inside subdirectories
-        matched_candidates = list(run_dir.rglob(Path(file_path).name))
-        if matched_candidates:
-            full_path = matched_candidates[0]
-        else:
-            raise HTTPException(status_code=404, detail=f"File not found: {file_path}")
+    full_path = (run_dir / file_path).resolve()
+    if not full_path.is_relative_to(run_dir.resolve()) or not full_path.is_file():
+        raise HTTPException(404, "Unknown artifact")
 
     suffix = full_path.suffix.lower()
     media_types = {
@@ -783,8 +615,8 @@ def download_pipeline_zip(run_id: str):
     if not run_dir or not run_dir.exists():
         raise HTTPException(status_code=404, detail=f"Run directory for {run_id} not found")
 
-    zip_buffer = io.BytesIO()
-    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+    zip_buffer = tempfile.SpooledTemporaryFile(max_size=4 * 1024 ** 2)
+    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
         for fpath in run_dir.rglob("*"):
             if fpath.is_file():
                 arcname = f"AI_Data_Science_Project/{fpath.relative_to(run_dir)}"
@@ -792,7 +624,8 @@ def download_pipeline_zip(run_id: str):
     zip_buffer.seek(0)
 
     return StreamingResponse(
-        zip_buffer,
+        iter(lambda: zip_buffer.read(65536), b""),
+        background=BackgroundTask(zip_buffer.close),
         media_type="application/zip",
         headers={
             "Content-Disposition": f'attachment; filename="AI_Data_Science_Project_{run_id}.zip"'
@@ -842,26 +675,14 @@ def download_ranked_model(run_id: str, rank: int):
         raise HTTPException(status_code=404, detail=f"Run directory for {run_id} not found")
 
     models_dir = run_dir / "06_Models"
-    if not models_dir.exists():
+    if not (models_dir / "model_metadata.json").exists():
         raise HTTPException(status_code=404, detail="Models directory not found")
 
-    # Match model_{rank:02d}_*.pkl or model_{rank}_*.pkl
-    matched = list(models_dir.glob(f"model_{rank:02d}_*.pkl"))
-    if not matched:
-        matched = list(models_dir.glob(f"model_{rank}_*.pkl"))
-    if not matched and rank == 1:
-        matched = list(models_dir.glob("best_model.pkl"))
-
-    if not matched:
-        # Fallback to sorted list of pkl files in 06_Models
-        pkl_files = [f for f in sorted(models_dir.glob("*.pkl")) if not f.name.startswith("preprocessing")]
-        if pkl_files and rank <= len(pkl_files):
-            matched = [pkl_files[rank - 1]]
-
-    if not matched:
-        raise HTTPException(status_code=404, detail=f"Model for rank {rank} not found")
-
-    target_file = matched[0]
+    manifest = json.loads((models_dir / "model_metadata.json").read_text(encoding="utf8"))
+    model = next((m for m in manifest["top_models"] if m["rank"] == rank), None)
+    if not model:
+        raise HTTPException(404, "Rank unavailable")
+    target_file = ensure_within(models_dir, models_dir / model["filename"])
     return FileResponse(
         target_file,
         filename=target_file.name,
@@ -877,38 +698,23 @@ def download_ranked_model(run_id: str, rank: int):
 # ──────────────────────────────────────────────────────────────────────────────
 @app.get("/api/settings")
 def get_settings():
-    settings = load_user_settings()
-    return {"settings": settings, "default_models": DEFAULT_PROVIDER_MODELS}
-
-
-@app.put("/api/settings")
-def update_settings(body: SettingsUpdate):
-    save_user_settings(body.settings)
-    return {"status": "saved"}
-
-
-@app.get("/api/settings/api-key/{provider}")
-def get_api_key(provider: str):
-    key = get_stored_api_key(provider)
-    # Mask the key for security
-    masked = key[:4] + "..." + key[-4:] if len(key) > 8 else "***"
-    return {"provider": provider, "has_key": bool(key), "masked": masked}
-
-
-@app.put("/api/settings/api-key")
-def set_api_key(body: ApiKeyUpdate):
-    set_stored_api_key(body.provider, body.key)
-    return {"status": "saved", "provider": body.provider}
+    return {"settings": {}, "default_models": DEFAULT_PROVIDER_MODELS, "hosted_only": bool(app.state.accounts)}
 
 
 @app.post("/api/test-connection")
 def test_connection(body: TestConnectionRequest):
+    if app.state.accounts and (body.provider not in DEFAULT_PROVIDER_MODELS or body.provider in ("custom", "ollama")):
+        raise HTTPException(400, "Choose a hosted provider")
+    if body.provider not in ("ollama", "custom") and not body.api_key.strip():
+        raise HTTPException(400, "Provider key required")
     ok, msg = test_llm_connection(body.provider, body.model, body.api_key, base_url=body.base_url)
     return {"success": ok, "message": msg}
 
 
 @app.post("/api/fetch-models")
 def fetch_models(body: FetchModelsRequest):
+    if app.state.accounts and (body.provider not in DEFAULT_PROVIDER_MODELS or body.provider in ("custom", "ollama") or not body.api_key.strip()):
+        raise HTTPException(400, "Choose a hosted provider and supply a key")
     models = list_provider_models(body.provider, body.api_key)
     return {"provider": body.provider, "models": models, "count": len(models)}
 
@@ -920,37 +726,20 @@ def fetch_models(body: FetchModelsRequest):
 def preview_dataset(path: str, rows: int = 6):
     import pandas as pd
 
-    candidate_paths = [
-        Path(path),
-        Path(path).resolve(),
-        _PROJECT_ROOT / path,
-        _PROJECT_ROOT / "storage" / "temp_uploads" / Path(path).name,
-        _PROJECT_ROOT / "data" / Path(path).name,
-        Path("storage/temp_uploads") / Path(path).name,
-        Path("data") / Path(path).name,
-    ]
-    file_path = None
-    for p in candidate_paths:
-        if p.exists() and p.is_file():
-            file_path = p.resolve()
-            break
-
-    if not file_path:
-        raise HTTPException(status_code=404, detail=f"File not found: {path}")
-
+    rows = max(1, min(rows, 100))
+    file_path = _dataset(path)
     try:
-        if file_path.suffix == ".csv":
-            df = pd.read_csv(file_path)
-        elif file_path.suffix in (".xlsx", ".xls"):
-            df = pd.read_excel(file_path)
-        elif file_path.suffix == ".parquet":
-            df = pd.read_parquet(file_path)
+        if file_path.suffix == ".parquet":
+            from pyarrow.parquet import ParquetFile
+            parquet = ParquetFile(file_path)
+            batch = next(parquet.iter_batches(batch_size=rows), None)
+            df = batch.to_pandas() if batch else pd.DataFrame(columns=parquet.schema.names)
+            total = parquet.metadata.num_rows
         else:
-            raise HTTPException(status_code=400, detail=f"Unsupported format: {file_path.suffix}")
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Failed to read file: {e}")
+            df = LoaderRegistry().load(file_path, nrows=rows + 1)
+            total = len(df) if len(df) <= rows else f"{rows}+"
+    except Exception as exc:
+        raise HTTPException(400, "Unable to preview dataset") from exc
 
     preview = df.head(rows)
     clean_rows = []
@@ -960,7 +749,7 @@ def preview_dataset(path: str, rows: int = 6):
     return JSONResponse(content=sanitize_json({
         "columns": list(preview.columns),
         "rows": clean_rows,
-        "total_rows": len(df),
+        "total_rows": total,
         "total_columns": len(df.columns),
         "dtypes": {col: str(dtype) for col, dtype in df.dtypes.items()},
     }))

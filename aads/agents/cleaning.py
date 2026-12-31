@@ -35,6 +35,7 @@ class CleaningAgent:
         self,
         df: pd.DataFrame,
         state: RunState,
+        train_index=None,
     ) -> tuple[pd.DataFrame, dict]:
         """Clean dataset and export artifacts into 02_Cleaned_Data/.
 
@@ -52,6 +53,7 @@ class CleaningAgent:
             target_column=state.target_column,
             missing_drop_threshold=0.80,
             winsorize_outliers=True,
+            train_index=train_index,
             drop_columns=state.columns_to_drop,
             drop_reasons=state.column_triage_reasons,
         )
@@ -91,7 +93,7 @@ class CleaningAgent:
                     description="Detailed log of all data cleaning transformations",
                 )
             except Exception as e:
-                logger.warning("cleaning_artifact_save_failed", error=str(e))
+                raise RuntimeError("cleaning_artifact_save_failed") from e
 
         # Record decision
         state.add_decision(

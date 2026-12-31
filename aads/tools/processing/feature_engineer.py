@@ -38,7 +38,7 @@ def generate_candidate_features(
         Tuple of (X_train_fe, X_test_fe, feature_log).
     """
     train_fe = X_train.copy()
-    test_fe = X_test.copy()
+
 
     log: dict[str, Any] = {
         "created_features": [],
@@ -63,8 +63,6 @@ def generate_candidate_features(
             skew = float(series.skew())
             if skew > 2.0:
                 feat_name = f"log_{col}"
-                train_fe[feat_name] = np.log1p(train_fe[col].clip(lower=0))
-                test_fe[feat_name] = np.log1p(test_fe[col].clip(lower=0))
                 log["created_features"].append({"name": feat_name, "type": "log_transform", "source": col})
 
     # 2. Pairwise numeric interactions (ratios & differences for top correlated features)
@@ -76,14 +74,10 @@ def generate_candidate_features(
 
                 # Difference feature
                 diff_name = f"diff_{c1}_{c2}"
-                train_fe[diff_name] = train_fe[c1] - train_fe[c2]
-                test_fe[diff_name] = test_fe[c1] - test_fe[c2]
                 log["created_features"].append({"name": diff_name, "type": "difference", "source": [c1, c2]})
 
                 # Ratio feature (safe division)
                 ratio_name = f"ratio_{c1}_{c2}"
-                train_fe[ratio_name] = train_fe[c1] / (train_fe[c2].abs() + 1e-6)
-                test_fe[ratio_name] = test_fe[c1] / (test_fe[c2].abs() + 1e-6)
                 log["created_features"].append({"name": ratio_name, "type": "ratio", "source": [c1, c2]})
 
     # 3. Date / Time features
@@ -91,10 +85,33 @@ def generate_candidate_features(
         if pd.api.types.is_datetime64_any_dtype(train_fe[col]):
             for part in ["month", "day", "dayofweek"]:
                 feat_name = f"{col}_{part}"
-                train_fe[feat_name] = getattr(train_fe[col].dt, part)
-                test_fe[feat_name] = getattr(test_fe[col].dt, part)
                 log["created_features"].append({"name": feat_name, "type": "datetime_part", "source": col})
 
-    log["retained_features"] = [f["name"] for f in log["created_features"][:max_new_features]]
-    logger.info("feature_engineering_completed", created=len(log["created_features"]))
-    return train_fe, test_fe, log
+    features = [f for f in log["created_features"] if f["name"] not in X_train][:max_new_features]
+    log["created_features"] = features
+    log["retained_features"] = [f["name"] for f in features]
+    return apply_features(X_train, features), apply_features(X_test, features), log
+
+
+def apply_features(frame, features):
+    df = frame.copy()
+    for spec in features:
+        name, kind, source = spec["name"], spec["type"], spec["source"]
+        if kind == "log_transform":
+            df[name] = np.log1p(df[source].clip(lower=0))
+        elif kind == "datetime_part":
+            df[name] = getattr(df[source].dt, name[len(source)+1:])
+        else:
+            a, b = (df[col] for col in source)
+            op = kind.removeprefix("ai_domain_")
+            if op in ("ratio", "/"):
+                df[name] = a / (b.abs() + 1e-6)
+            elif op in ("difference", "-"):
+                df[name] = a - b
+            elif op == "*":
+                df[name] = a * b
+            elif op == "+":
+                df[name] = a + b
+            else:
+                raise ValueError(f"Unknown feature operation {op}")
+    return df

@@ -63,7 +63,7 @@ class DataQualityAgent:
                     description=f"Data quality report (Health Score: {report.overall_score}/100, Issues: {len(report.issues)})",
                 )
             except Exception as e:
-                logger.warning("data_quality_artifact_save_failed", error=str(e))
+                raise RuntimeError("data_quality_artifact_save_failed") from e
 
         # Log decision
         state.add_decision(

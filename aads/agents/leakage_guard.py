@@ -93,7 +93,7 @@ class LeakageGuard:
                     description=f"Leakage audit (Has Leakage: {report['has_leakage']}, Critical: {len(report['critical_issues'])}, Pruned: {len(leaky_cols)})",
                 )
             except Exception as e:
-                logger.warning("leakage_artifact_save_failed", error=str(e))
+                raise RuntimeError("leakage_artifact_save_failed") from e
 
         # Log decision
         pruned_msg = f" Pruned {len(leaky_cols)} leaky feature(s): {', '.join(leaky_cols)}." if leaky_cols else ""

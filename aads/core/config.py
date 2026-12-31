@@ -117,6 +117,12 @@ class AADSConfig(BaseSettings):
         default=ExecutionEngine.PANDAS,
         description="Default data-processing engine",
     )
+    large_file_bytes: int = Field(default=64 * 1024**2, ge=1)
+    working_rows: int = Field(default=12000, ge=50, le=100000)
+    stream_features: list[str] = Field(default_factory=list, max_length=32)
+    event_interval: Optional[str] = None
+    forecast_horizon: int = Field(default=7, ge=0, le=4096)
+    time_column: Optional[str] = None
     pandas_row_limit: int = Field(
         default=500_000,
         description="Row threshold above which Polars/DuckDB is preferred",

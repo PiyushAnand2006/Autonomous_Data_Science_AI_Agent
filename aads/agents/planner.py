@@ -189,13 +189,13 @@ class GoalPlannerAgent:
 
         # Check target column profile to confirm classification vs regression
         has_explicit_class_hint = any(w in obj_lower for w in ["classif", "churn", "predict category", "category", "spam", "survived", "fraud", "binary", "default"])
-        if target and task_type not in (TaskType.CLUSTERING, TaskType.ANOMALY, TaskType.DESCRIPTIVE):
+        if target and task_type not in (TaskType.CLUSTERING, TaskType.ANOMALY, TaskType.FORECASTING, TaskType.DESCRIPTIVE):
             target_meta = next((c for c in profile.columns if c.name == target), None)
             if target_meta:
                 is_num = target_meta.dtype.lower() in ("float64", "float32", "float", "int64", "int32", "int", "numeric")
                 is_float = "float" in target_meta.dtype.lower()
                 unique_cnt = target_meta.unique_count
-                if not has_explicit_class_hint and (is_float or (is_num and unique_cnt > 20)):
+                if not has_explicit_class_hint and is_num and unique_cnt > 2 and (is_float or unique_cnt > 20):
                     task_type = TaskType.REGRESSION
                 elif unique_cnt <= 20 or has_explicit_class_hint:
                     task_type = TaskType.CLASSIFICATION
@@ -287,6 +287,7 @@ class GoalPlannerAgent:
         self,
         profile: DatasetProfile,
         state: RunState,
+        resolved_task: TaskType | None = None,
     ) -> TaskPlan:
         """Formulate a task plan using LLM or heuristic fallback.
 
@@ -300,7 +301,14 @@ class GoalPlannerAgent:
         user_objective = state.user_objective or "Analyze the dataset and build a predictive model."
         target_column_hint = state.target_column or (profile.target_candidates[0] if profile.target_candidates else "None")
 
-        llm = self._get_llm_instance()
+        if state.target_column:
+            names = {c.name.lower(): c.name for c in profile.columns}
+            if state.target_column.strip().lower() not in names:
+                raise ValueError(f"Unknown target column: {state.target_column}")
+            state.target_column = names[state.target_column.strip().lower()]
+        llm = self.llm
+        if llm is None and self.config.execution_mode == "ai":
+            llm = self._get_llm_instance()
         plan_obj: TaskPlan
 
         if llm is None:
@@ -361,7 +369,7 @@ class GoalPlannerAgent:
                         except ValueError:
                             task_type = TaskType.CLASSIFICATION
 
-                        raw_target = parsed_json.get("target_column") or state.target_column
+                        raw_target = state.target_column or parsed_json.get("target_column")
                         all_cols = [c.name for c in profile.columns] if profile.columns else []
                         resolved_target = None
                         if raw_target:
@@ -437,22 +445,23 @@ class GoalPlannerAgent:
                 plan_obj.target_column = profile.target_candidates[0] if profile.target_candidates else all_cols[-1]
 
         # Double check target column profile to guarantee task_type consistency (regression vs classification)
-        if plan_obj.target_column and plan_obj.task_type not in (TaskType.CLUSTERING, TaskType.ANOMALY, TaskType.DESCRIPTIVE):
+        if plan_obj.target_column and plan_obj.task_type not in (TaskType.CLUSTERING, TaskType.ANOMALY, TaskType.FORECASTING, TaskType.DESCRIPTIVE):
             target_meta = next((c for c in profile.columns if c.name == plan_obj.target_column), None)
             if target_meta:
                 is_float = "float" in target_meta.dtype.lower()
                 is_num = target_meta.dtype.lower() in ("float64", "float32", "float", "int64", "int32", "int", "numeric")
                 unique_cnt = target_meta.unique_count
-                if is_float or (is_num and (unique_cnt > 20 or (profile.n_rows > 50 and unique_cnt / profile.n_rows > 0.05 and unique_cnt > 10))):
-                    if plan_obj.task_type != TaskType.REGRESSION:
-                        logger.info("planner_auto_corrected_task_to_regression", target=plan_obj.target_column, unique_values=unique_cnt, dtype=target_meta.dtype)
-                        plan_obj.task_type = TaskType.REGRESSION
-                        if not plan_obj.metric or plan_obj.metric in ["accuracy", "f1", "roc_auc", "precision", "recall"]:
-                            plan_obj.metric = "r2"
-                elif unique_cnt <= 20 and not is_float:
-                    if plan_obj.task_type not in (TaskType.CLASSIFICATION, TaskType.CLUSTERING):
-                        plan_obj.task_type = TaskType.CLASSIFICATION
+                if is_num:
+                    binary = unique_cnt == 2
+                    continuous = unique_cnt > 20 or (is_float and not binary)
+                    plan_obj.task_type = TaskType.REGRESSION if continuous else TaskType.CLASSIFICATION
+                else:
+                    plan_obj.task_type = TaskType.CLASSIFICATION
+                plan_obj.metric = "rmse" if plan_obj.task_type == TaskType.REGRESSION else "f1"
 
+        if resolved_task is not None:
+            plan_obj.task_type = resolved_task
+            plan_obj.metric = "f1" if resolved_task == TaskType.CLASSIFICATION else "rmse"
         # Update state with plan
         state.task_type = plan_obj.task_type
         if plan_obj.target_column:

@@ -76,8 +76,15 @@ def audit_leakage(
         for col in numeric_features:
             non_null_mask = X_train[col].notna() & y_train.notna()
             if non_null_mask.sum() > 5:
-                corr = np.corrcoef(X_train.loc[non_null_mask, col], y_train.loc[non_null_mask])[0, 1]
+                feature = X_train.loc[non_null_mask, col]
+                labels = y_train.loc[non_null_mask]
+                if feature.nunique() < 2 or labels.nunique() < 2:
+                    continue
+                corr = np.corrcoef(feature, labels)[0, 1]
                 if not np.isnan(corr) and abs(corr) >= 0.99:
+                    if not X_train[col].eq(y_train).all() and "proxy" not in str(col).lower():
+                        report["warnings"].append(f"Review availability of {col} at prediction time (r={corr:.4f})")
+                        continue
                     report["has_leakage"] = True
                     if col not in leaky_cols:
                         leaky_cols.append(str(col))
@@ -97,7 +104,7 @@ def audit_leakage(
                     max_per_row = ct.max(axis=1)
                     row_sums = ct.sum(axis=1)
                     purity = (max_per_row == row_sums).mean()
-                    if purity >= 0.98 and len(row_sums[row_sums > 5]) > 2:
+                    if purity >= 0.98 and len(row_sums[row_sums > 5]) >= 2:
                         report["has_leakage"] = True
                         if col not in leaky_cols:
                             leaky_cols.append(str(col))
@@ -107,30 +114,10 @@ def audit_leakage(
             except Exception:
                 pass
 
-        # Check numeric features for non-overlapping boundary cuts of the target (e.g. Risk_Score: Low 13-34, Med 35-64, High 65-100)
         for col in numeric_features:
-            if col in leaky_cols:
-                continue
-            try:
-                grouped = X_train.groupby(y_train)[col].agg(["min", "max", "count"]).dropna()
-                if len(grouped) > 1 and (grouped["count"] > 10).all():
-                    # Sort groups by min
-                    sorted_g = grouped.sort_values("min")
-                    # Check if max of group i <= min of group i+1 (strict non-overlapping ranges)
-                    non_overlapping = True
-                    for idx in range(len(sorted_g) - 1):
-                        if sorted_g.iloc[idx]["max"] >= sorted_g.iloc[idx + 1]["min"]:
-                            non_overlapping = False
-                            break
-                    if non_overlapping:
-                        report["has_leakage"] = True
-                        if col not in leaky_cols:
-                            leaky_cols.append(str(col))
-                        report["critical_issues"].append(
-                            f"Feature '{col}' has completely non-overlapping numeric ranges across target '{target_name}' classes, indicating it was discretized directly from '{target_name}'."
-                        )
-            except Exception:
-                pass
+            if X_train[col].eq(y_train).all() and col not in leaky_cols:
+                leaky_cols.append(col)
+                report["critical_issues"].append(f"{col} exactly copies the target")
 
     # 5. Check for exact row duplicate contamination between Train and Test sets
     if len(X_train) > 0 and len(X_test) > 0 and len(X_train.columns) > 0:

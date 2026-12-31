@@ -32,18 +32,7 @@ export function Leaderboard({ result }) {
       }))
     : []);
 
-  // Rank by the first available metric: F1 > Accuracy > ROC-AUC > RMSE (asc) > R² > Silhouette
-  const allCandidates = [...rawCandidates]
-    .sort((a, b) => {
-      if (a.f1 != null && b.f1 != null && Math.abs(b.f1 - a.f1) > 1e-6) return b.f1 - a.f1;
-      if (a.accuracy != null && b.accuracy != null && Math.abs(b.accuracy - a.accuracy) > 1e-6) return b.accuracy - a.accuracy;
-      if (a.roc_auc != null && b.roc_auc != null && Math.abs(b.roc_auc - a.roc_auc) > 1e-6) return b.roc_auc - a.roc_auc;
-      if (a.rmse != null && b.rmse != null && Math.abs(a.rmse - b.rmse) > 1e-6) return a.rmse - b.rmse;
-      if (a.r2 != null && b.r2 != null && Math.abs(b.r2 - a.r2) > 1e-6) return b.r2 - a.r2;
-      if (a.silhouette != null && b.silhouette != null && Math.abs(b.silhouette - a.silhouette) > 1e-6) return b.silhouette - a.silhouette;
-      return (a.rank || 0) - (b.rank || 0);
-    })
-    .map((cand, idx) => ({ ...cand, rank: idx + 1 }));
+  const allCandidates = rawCandidates;
 
   const metricKeys = ['accuracy', 'f1', 'precision', 'recall', 'roc_auc', 'rmse', 'mae', 'r2', 'silhouette'].filter(
     (key) => allCandidates.some((c) => c[key] !== undefined && c[key] !== null)
@@ -127,8 +116,8 @@ function PageHead() {
         Model <span className="gradient-ink">leaderboard</span>
       </h1>
       <p className="page-lede">
-        The top {4} architectures were validated on isolated holdout partitions and exported as
-        production-ready serialized binaries to <code>06_Models/</code>.
+        Compare candidate scores and download saved models. For supervised runs,
+        validation scores determine rank. The dashboard shows the winner’s independent test scores.
       </p>
       <hr className="head-rule" />
     </header>

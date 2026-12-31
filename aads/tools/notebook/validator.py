@@ -5,11 +5,9 @@ in an isolated namespace to verify syntax, execution correctness, and reproducib
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import time
-import traceback
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -79,53 +77,23 @@ def validate_and_execute_notebook(
     # Set working directory to notebook's parent folder so relative paths resolve
     target_cwd = Path(working_dir).resolve() if working_dir else nb_path.parent
 
-    # Execution namespace
-    exec_globals: dict[str, Any] = {
-        "__name__": "__main__",
-        "__file__": str(nb_path),
-    }
+    import subprocess
+    import sys
 
     start_time = time.perf_counter()
+    errors = []
     executed_count = 0
-    errors: list[str] = []
-
-    import os
-    _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-    orig_cwd = _PROJECT_ROOT if _PROJECT_ROOT.exists() else Path.cwd()
-
+    # A private cwd and interpreter prevent interference with other requests.
     try:
-        os.chdir(target_cwd)
-        for idx, cell in enumerate(code_cells):
-            source_lines = cell.get("source", [])
-            source_code = "".join(source_lines) if isinstance(source_lines, list) else str(source_lines)
-
-            # Skip empty cells
-            if not source_code.strip():
-                continue
-
-            # Check AST syntax before execution
-            try:
-                tree = ast.parse(source_code)
-            except SyntaxError as se:
-                err_msg = f"SyntaxError in cell {idx + 1}: {se.msg} (line {se.lineno})"
-                errors.append(err_msg)
-                logger.warning("notebook_cell_syntax_error", cell_idx=idx + 1, error=err_msg)
-                break
-
-            # Execute cell
-            try:
-                exec(compile(tree, filename=f"<cell_{idx+1}>", mode="exec"), exec_globals)
-                executed_count += 1
-            except Exception as cell_err:
-                err_msg = f"RuntimeError in cell {idx + 1}: {type(cell_err).__name__}: {str(cell_err)}"
-                errors.append(err_msg)
-                logger.warning("notebook_cell_runtime_error", cell_idx=idx + 1, error=err_msg)
-                break
-
-    except Exception as outer_err:
-        errors.append(f"Execution setup failed: {outer_err}")
-    finally:
-        os.chdir(orig_cwd)
+        source = "\n".join("".join(cell["source"]) for cell in code_cells)
+        source = f"import os, sys\nos.chdir(sys.argv[1])\n{source}"
+        subprocess.run([sys.executable, "-I", "-X", "utf8", "-", str(target_cwd)], input=source,
+                       capture_output=True, encoding="utf8", timeout=120, check=True)
+        executed_count = total_code_cells
+    except subprocess.CalledProcessError as exc:
+        errors.append(exc.stderr[-1500:])
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        errors.append(str(exc))
 
     duration = round(time.perf_counter() - start_time, 4)
     success = (len(errors) == 0) and (executed_count == total_code_cells or total_code_cells == 0)

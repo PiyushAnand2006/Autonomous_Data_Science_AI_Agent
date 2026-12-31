@@ -50,12 +50,12 @@ https://github.com/user-attachments/assets/19909ecb-c12d-4c46-b9bd-69c37d27e0df
 - 🌐 **Multi-Provider LLM Intelligence**: Pluggable agent reasoning powered by **OpenRouter, Google Gemini, Anthropic Claude, OpenAI, Groq, or Ollama (Local)** with dynamic searchable model discovery.
 - ⚡ **Dual Execution Engines (AI vs Local)**:
   - **✨ AI-Powered Agentic Mode**: Uses LLM cognition to reason over edge cases, formulate strategic analytical plans, and write custom diagnostic interpretations.
-  - **💻 Local (Deterministic) Mode**: Fully offline, rule-based, deterministic pipeline executing instantly without external API keys.
-- 🛡️ **Zero Data-Leakage Guarantee**: Enforces rigorous train/val/test boundary guards before scaling and encoding transformations.
+  - **💻 Local (Deterministic) Mode**: Fully offline, rule-based, deterministic pipeline without external API keys.
+- 🛡️ **Leakage checks** — Statistical cleaning, scaling and encoding use training rows. Review flagged proxies for availability at prediction time.
 - 🏆 **Comprehensive Model Leaderboard**: Evaluates 10+ candidate algorithms (RandomForest, ExtraTrees, GradientBoosting, XGBoost, CatBoost, LightGBM, Linear/Logistic models) with multi-metric ranking and download capabilities.
 - 🔍 **Interactive Dataset Exploration**: Instant dataset previews with collapsible accordion viewers and authentic raw feature casing preservation.
 - 📦 **1-Click Full Project Export**: Exports a self-contained `.ZIP` bundle containing cleaned CSVs, serialized model weights (`.pkl`), an interactive validated Jupyter Notebook (`.ipynb`), high-res EDA charts (`.png`), and executive markdown reports (`.md`).
-- 📁 **High-Capacity Dataset Uploads**: Supports CSV, XLSX, and Parquet uploads with support for up to 500 MB datasets.
+- 📁 **High-Capacity Dataset Uploads**: General AutoML accepts CSV, Parquet and XLSX uploads up to 2 GiB. Large inputs use a full scan and a bounded working set. See the [benchmark](docs/load-test.md) for coverage and limits.
 
 ---
 
@@ -68,7 +68,7 @@ flowchart TB
     %% Inputs
     subgraph Inputs ["📥 1. Input & Objective Ingestion"]
         direction TB
-        RawData["📁 Raw Tabular Dataset<br/><i>(CSV, XLSX, Parquet up to 500MB)</i>"]
+        RawData["📁 Raw Tabular Dataset<br/><i>(CSV, XLSX, Parquet · up to 2 GiB)</i>"]
         UserGoal["🎯 Natural Language Objective<br/><i>(e.g., 'Predict churn & find drivers')</i>"]
     end
 
@@ -150,7 +150,7 @@ flowchart TB
 4. **EDA Agent**: Generates publication-grade distribution, correlation, and categorical visualization plots.
 5. **Cleaning Agent**: Sanitizes null values, fixes types, and eliminates duplicates with transparent audit logs.
 6. **Split Manager**: Partitions data into strictly separated Train, Validation, and Test holdouts.
-7. **Leakage Guard**: Validates zero feature overlap or target leakage across partitions.
+7. **Leakage Guard**: Checks overlap and likely target proxies.
 8. **Feature Engineering Agent**: Synthesizes interaction terms, polynomial features, and domain-specific indicators.
 9. **Preprocessing Agent**: Applies adaptive one-hot / target encoding, imputation, and feature scaling.
 10. **ML Experiment Agent**: Trains candidate algorithms and maintains comprehensive benchmark rankings.
@@ -171,8 +171,8 @@ flowchart TB
 ### 📊 Machine Learning & Data Engines
 - **Scikit-Learn**: Core ML algorithms, pipelines, cross-validation, and metrics evaluation.
 - **XGBoost, CatBoost, LightGBM**: State-of-the-art gradient boosted decision trees.
-- **Pandas, Polars, PyArrow, OpenPyXL**: High-performance multi-engine tabular processing.
-- **DuckDB**: Fast in-process analytical SQL queries.
+- **Pandas, PyArrow and OpenPyXL** handle tabular processing.
+- **DuckDB and Polars** read CSV and Parquet data.
 
 ### 🎨 Frontend UI & Visualization
 - **React 18 + Vite**: High-performance single-page app with a workspace sidebar, real-time pipeline console, and artifact manager.
@@ -263,6 +263,35 @@ npm run dev
 ```
 Open **[http://localhost:5173](http://localhost:5173)** in your browser.
 
+### Session behavior and deployment
+
+The React build uses the same origin as the API by default. Vite development uses localhost:8000. For local use, keep the app and API on the same hostname. Anonymous development sessions use an HTTP-only cookie. The Streamlit demo and CLI are local tools. Only the React and FastAPI stack implements account access and durable jobs.
+
+For a single-host installation, follow [the deployment guide](docs/deployment.md). Production requires HTTPS and operator-provisioned accounts. Each API process runs one training job at a time. SQLite stores the queue, progress and approval decisions. Interrupted local runs restart with the same ID. Semi-autonomous mode pauses for plan approval. Manual runs also pause before training. Each checkpoint expires after five minutes.
+
+Small CSV and Parquet files support pandas, Polars and DuckDB. Select pandas for Excel. For larger jobs, prefer CSV or Parquet and the FastAPI interface. Streamlit holds uploads in memory and points to local files for projects over 64 MiB.
+
+General AutoML switches to DuckDB batches at 64 MiB by default, including estimated uncompressed Parquet and XLSX sizes. The XLSX reader writes the first sheet to temporary CSV. Allow disk space for expansion and memory for shared strings. Use UTF-8 and consistent column types for large CSVs.
+
+- Every batch contributes to row counts, missing counts and integer/float statistics in `10_Metadata/source_scan.json`. Nonfinite numbers count as missing.
+- Profiling, charts and data quality use up to 12,000 observations by default. `AADS_WORKING_ROWS` controls this preview. It does not cap large-file training. Width and row size can reduce preview size. Time series preview the most recent observations.
+- Large classification and regression jobs encode batches into temporary float32 files. LightGBM compares two boosting checkpoints on validation data. For binary labels, the training minority is positive. The learner applies a square-root imbalance weight and chooses its classification threshold by validation F1. Review precision and recall on the untouched test partition. Multiclass runs support up to 256 labels.
+- See `10_Metadata/split.json` for training, validation, independent test, excluded target and deployment counts. The ranked model is the evaluated estimator. After scoring, `06_Models/full_refit.pkl` trains on every eligible row, including validation and test observations. Both models accept raw pandas frames and return original labels or numeric predictions. Do not score the deployment refit on these same rows.
+- Large forecasts use chronological partitions and a calendar model with the entire source sorted by time. Positive horizons require complete numeric targets and regular, unique timestamps. Use hourly or daily event mode for repeated timestamps. The event workflow aggregates every row before selecting a forecast model.
+- Large clustering and anomaly jobs fit MiniBatchKMeans and an online one-class SVM over every observation. Preprocessing and cluster count use the preview. `09_Experiments/source_assignments.parquet` contains predictions in input order with zero-based source positions. The cleaned preview retains its own assignments CSV.
+- Resource use depends on data shape. Allow at least four bytes per encoded cell on scratch disk plus temporary sorting, uploads, snapshots and archives. Binned LightGBM training still consumes memory proportional to dataset size. Text features are hashed and may collide. Check explicit drop instructions for target proxies and identifiers. Repeated observations remain in the source, so grouped data may need separate evaluation. See [the large-data benchmark](docs/load-test.md).
+
+- **Streaming numeric regression** reads CSV or Parquet in Arrow batches. Set a numeric target and 1–32 explicitly chosen numeric predictors available at prediction time. Use source order suitable for a train, validation and test split. CLI example: `python -m aads.cli --data trips.csv --target fare_amount --stream-features trip_distance passenger_count`.
+- **Hourly or daily event forecasting** counts timestamped rows in UTC bins, filling empty bins with zero. Supply timestamps with offsets if local clock changes matter. Use `python -m aads.cli --data trips.csv --time-column tpep_pickup_datetime --event-interval h --forecast-horizon 24`.
+- Streaming workflows are local-only and use Arrow independently of the standard engine choice. Only the web API and CLI expose them. The API upload limit is separate from in-memory training capacity.
+
+### Standard in-memory workflows
+
+- Classification and regression use validation F1 and RMSE respectively. The test score belongs only to the winner. Model metadata includes a three-fold training stability check with fixed column exclusions and local features, or a reason it was skipped.
+- Forecasting uses a numeric target, one timestamp per row and chronological splits. A positive horizon (default 7, maximum 4,096) requires regular intervals. Calendar regressors compete with persistence, local-level, seasonal, damped seasonal and lag-based forecasts. History updates only after a forecast block ends. For local-level and last-value forecasts, the effect of the last observations fades exponentially toward the best validation calendar model after one season or the requested block, whichever comes first. Fixed-origin test metrics and rolling-origin errors are reported separately. The system refits the selected estimator on the retained history after scoring and exports `08_Reports/future_forecast.csv` and `06_Models/forecast_refit.pkl`. Set the horizon to 0 for chronological evaluation with supplied predictors. CLI options include `--engine`, `--time-column` and `--forecast-horizon`.
+- Descriptive analysis stops after profiling and exploration. Clustering selects KMeans by in-sample silhouette. Anomaly detection uses Isolation Forest. Both produce assignments for cleaned rows and have no supervised leaderboard.
+- The generated notebook inspects run artifacts read-only. Reuse the exported preprocessor’s transform_raw method with the AUDAS Python package installed. For classification, decode model output indices using model.aads_classes_. Load only trusted pickle files.
+
 ### 3. Option B: Run Streamlit App
 ```bash
 streamlit run aads/app/streamlit_app.py
@@ -274,7 +303,7 @@ Open **[http://localhost:8501](http://localhost:8501)** in your browser.
 ## 🛡️ Guardrails & Core Principles
 
 - **Data Immutability**: The original raw dataset is treated as read-only and preserved untouched in `01_Raw_Data/`.
-- **Strict Leakage Prevention**: Transformers and scalers are fitted strictly on training partitions to ensure zero data leakage.
+- **Holdout evaluation** — Select models on validation rows, then evaluate the winner on separate test rows.
 - **Auditability**: Every decision, imputation rationale, and feature selection is recorded in `10_Metadata/run_state.json`.
 
 ---

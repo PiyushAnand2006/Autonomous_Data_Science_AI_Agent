@@ -86,6 +86,31 @@ class LoaderRegistry:
         Returns:
             A Pandas DataFrame with the loaded data.
         """
+        engine = kwargs.pop("engine_name", "pandas")
+        if engine != "pandas":
+            path = Path(path)
+            if path.suffix.lower() not in (".csv", ".parquet"):
+                raise DataLoadError("Use pandas for Excel files")
+            if engine == "polars":
+                import csv
+                import polars as pl
+                if path.suffix.lower() == ".parquet":
+                    scan = pl.scan_parquet(path, glob=False, hive_partitioning=False)
+                else:
+                    with path.open(encoding="utf-8-sig") as stream:
+                        line = stream.readline(65536)
+                    try:
+                        separator = csv.Sniffer().sniff(line, delimiters=",;|\t").delimiter
+                    except csv.Error:
+                        separator = ","
+                    scan = pl.scan_csv(path, separator=separator, infer_schema_length=10000, glob=False)
+                return scan.collect(engine="streaming").to_pandas()
+            if engine == "duckdb":
+                import duckdb
+                with duckdb.connect(config={"threads": 2, "allow_unsigned_extensions": False}) as db:
+                    reader = db.read_parquet if path.suffix.lower() == ".parquet" else db.read_csv
+                    return reader(str(path)).df()
+            raise DataLoadError("Unsupported ingestion engine")
         loader = self.get_loader(path)
         logger.info(
             "loading_dataset",

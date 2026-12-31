@@ -117,3 +117,22 @@ class TestPhase4Agents:
         leakage_rep = guard.run(X_train, X_test, y_train, y_test, state)
         assert "leakage_check" in state.completed_phases
         assert (mgr.get_path("metadata") / "leakage_audit.json").exists()
+
+
+def test_training_imputation_is_independent_of_test_rows():
+    df = pd.DataFrame({"x": np.arange(100, dtype=float), "target": np.arange(100) % 2})
+    train, _, test, *_ = split_dataset(df, "target")
+    df.loc[train.index[0], "x"] = np.nan
+    for offset in (-200, 200):
+        df.loc[test.index, "x"] = offset + np.arange(len(test))
+        clean, _ = clean_dataset(df, "target", train_index=train.index)
+        assert clean.loc[train.index[0], "x"] == df.loc[train.index, "x"].median()
+
+
+def test_binary_proxy_is_detected_and_strong_numeric_signal_is_retained():
+    x = pd.DataFrame({"copy": ["yes", "no"] * 30})
+    y = pd.Series([0, 1] * 30)
+    assert "copy" in audit_leakage(x, x.iloc[:0], y, y.iloc[:0], "label")["leaky_columns"]
+    x = pd.DataFrame({"sqft": range(60)})
+    report = audit_leakage(x, x.iloc[:0], x.sqft * 25., y.iloc[:0], "price")
+    assert not report["leaky_columns"] and report["warnings"]

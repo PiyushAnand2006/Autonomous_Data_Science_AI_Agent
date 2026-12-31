@@ -44,6 +44,8 @@ class ReplanningAgent:
             Dict containing decision (should_stop: bool, next_action: str, reasoning: str).
         """
         task_type = state.task_type or TaskType.CLASSIFICATION
+        if task_type == TaskType.FORECASTING:
+            task_type = TaskType.REGRESSION
         metrics = evaluation_report.get("metrics", {})
         max_iters = self.config.max_experiment_iterations
 
@@ -65,22 +67,22 @@ class ReplanningAgent:
             elif r2 < 0.30 and current_iteration < 2:
                 should_stop = False
                 next_action = "tune_hyperparameters"
-                reasoning = f"Moderate regression score (R2 = {r2:.3f}). Recommending hyperparameter search on gradient boosting."
+                reasoning = f"Low regression score (R2 = {r2:.3f}). Recommending hyperparameter search on random forests."
             else:
                 should_stop = True
-                reasoning = f"Acceptable regression score (R2 = {r2:.3f}) within iteration budget."
+                reasoning = f"Final regression score (R2 = {r2:.3f}) within iteration budget."
         else:
-            acc = metrics.get("accuracy", 0.0)
+            acc = metrics.get("f1", metrics.get("accuracy", 0.0))
             if acc >= 0.90:
                 should_stop = True
-                reasoning = f"High classification accuracy achieved ({acc*100:.1f}%). Concluding experiments."
+                reasoning = f"High classification validation score achieved ({acc*100:.1f}%). Concluding experiments."
             elif acc < 0.65 and current_iteration < 2:
                 should_stop = False
                 next_action = "tune_hyperparameters"
-                reasoning = f"Classification accuracy is {acc*100:.1f}%. Suggesting parameter tuning."
+                reasoning = f"Classification validation score is {acc*100:.1f}%. Suggesting parameter tuning."
             else:
                 should_stop = True
-                reasoning = f"Classification accuracy ({acc*100:.1f}%) satisfies baseline objective."
+                reasoning = f"Classification validation score ({acc*100:.1f}%) at the end of the search."
 
         state.mark_phase_complete("replanning")
 

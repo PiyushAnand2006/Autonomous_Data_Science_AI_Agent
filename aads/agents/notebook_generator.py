@@ -58,13 +58,15 @@ class NotebookGeneratorAgent:
         notebook_dict = build_project_notebook(
             state=state,
             raw_data_filename=raw_data_filename,
+            run_options=self.config.model_dump(mode="json", include={"random_seed", "default_engine", "stream_features",
+                "event_interval", "large_file_bytes", "working_rows", "time_column", "forecast_horizon", "test_size", "validation_size"}),
             best_model_name=best_model_name,
             top_models=top_models,
         )
 
         state.mark_phase_complete("notebook_generation")
 
-        validation_result = NotebookValidationResult(success=True)
+        validation_result = NotebookValidationResult(success=False)
 
         # Save to 05_Notebook/
         if self.artifact_manager:
@@ -105,7 +107,9 @@ class NotebookGeneratorAgent:
                 )
 
             except Exception as e:
-                logger.warning("notebook_artifact_save_failed", error=str(e))
+                raise RuntimeError("Could not persist notebook") from e
+            if not validation_result.success:
+                raise RuntimeError(f"Notebook validation failed: {validation_result.errors}")
 
         # Log decision
         state.add_decision(

@@ -33,7 +33,10 @@ class TestLLMFactory:
         except ConfigError as e:
             assert "requires" in str(e)
 
-    def test_list_provider_models_fallback(self):
+    def test_list_provider_models_fallback(self, monkeypatch):
+        def offline(*args):
+            raise OSError("offline")
+        monkeypatch.setattr("socket.getaddrinfo", offline)
         from aads.core.llm import list_provider_models
         models = list_provider_models("openrouter")
         assert isinstance(models, list)

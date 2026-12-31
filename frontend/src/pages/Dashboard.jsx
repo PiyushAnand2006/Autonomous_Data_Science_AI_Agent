@@ -3,13 +3,18 @@ import { Card } from '../components/Card';
 import { FileUploader } from '../components/FileUploader';
 import { PipelineConsole } from '../components/PipelineConsole';
 import { Icon } from '../components/Icon';
-import { launchPipeline, subscribeToPipelineStream, getPipelineResult, previewDataset, getZipDownloadUrl } from '../api';
+import { approveRun, launchPipeline, subscribeToPipelineStream, getPipelineResult, previewDataset, getFileDownloadUrl, getZipDownloadUrl } from '../api';
 
 const DEFAULT_OBJECTIVE = 'Predict customer churn, discover key behavioral drivers, and export top performing ML models.';
 
 export function Dashboard({ settings, setSettings, onOpenSettings, currentResult, setCurrentResult, onNavigateTab }) {
   const [dataFile, setDataFile] = useState(null);
   const [objective, setObjective] = useState(DEFAULT_OBJECTIVE);
+  const [horizon, setHorizon] = useState(7);
+  const [timeColumn, setTimeColumn] = useState('');
+  const [workflow, setWorkflow] = useState('');
+  const [inputs, setInputs] = useState('');
+  const events = workflow === 'h' || workflow === 'D';
   const [targetCol, setTargetCol] = useState('');
   const [previewData, setPreviewData] = useState(null);
   const [isPreviewOpen, setIsPreviewOpen] = useState(false);
@@ -19,6 +24,7 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
   const [status, setStatus] = useState(currentResult ? 'completed' : 'idle');
   const [error, setError] = useState(null);
   const [modeNotice, setModeNotice] = useState(null);
+  const [checkpoint, setCheckpoint] = useState(null);
   const activeStreamCloseRef = useRef(null);
 
   // NOTE: no auto-reset effect here. Mode switches and file changes already
@@ -26,6 +32,8 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
   // result arrival and wipe the finished console's audit trail.
 
   useEffect(() => {
+    const id = sessionStorage.getItem('aads_run');
+    if (id && !currentResult) followRun(id);
     return () => {
       if (activeStreamCloseRef.current) {
         activeStreamCloseRef.current();
@@ -42,6 +50,8 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
   };
 
   const resetRunState = () => {
+    sessionStorage.removeItem('aads_run');
+    setCheckpoint(null);
     setLogs([]);
     setStatus('idle');
     setError(null);
@@ -67,6 +77,8 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
   const handleFileReady = async (fileInfo) => {
     stopActiveStream();
     setDataFile(fileInfo);
+    setWorkflow('');
+    setInputs('');
     setCurrentResult(null);
     resetRunState();
 
@@ -98,7 +110,11 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
     const payload = {
       data_path: dataFile.path,
       user_objective: objective,
-      target_column: targetCol,
+      target_column: events ? null : targetCol.trim(),
+      stream_features: workflow === 'numeric' ? inputs.split(',').map(s => s.trim()).filter(Boolean) : [],
+      event_interval: events ? workflow : null,
+      forecast_horizon: Number(horizon),
+      time_column: timeColumn.trim() || null,
       execution_mode: settings.execution_mode || 'local',
       autonomy: settings.autonomy || 'fully_autonomous',
       engine: settings.engine || 'pandas',
@@ -106,7 +122,7 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
       storage_dir: settings.storage_dir || '',
       llm_provider: settings.selected_provider || 'openrouter',
       llm_model: settings.selected_model || '',
-      llm_api_key: settings.api_keys?.[settings.selected_provider] || '',
+      llm_api_key: isAiMode ? settings.api_keys?.[settings.selected_provider] || '' : '',
       custom_base_url: settings.custom_base_url || '',
       custom_provider_name: settings.custom_provider_name || '',
     };
@@ -114,59 +130,8 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
     try {
       stopActiveStream();
       const res = await launchPipeline(payload);
-      setRunId(res.run_id);
-
-      const unsubscribe = subscribeToPipelineStream(
-        res.run_id,
-        (msg) => {
-          setLogs((prev) => {
-            // Model training progress lines replace the previous one (same slot)
-            const isCandidateProgress = msg.includes('[Model ') || msg.includes('Training candidate machine learning models');
-            if (isCandidateProgress) {
-              const existingIdx = prev.findIndex((l) => l.includes('[Model ') || l.includes('Training candidate machine learning models'));
-              if (existingIdx !== -1) {
-                const nextLogs = [...prev];
-                nextLogs[existingIdx] = msg;
-                return nextLogs;
-              }
-            }
-            return [...prev, msg];
-          });
-        },
-        (err) => {
-          activeStreamCloseRef.current = null;
-          setError(err);
-          setIsRunning(false);
-          setStatus('error');
-        },
-        async () => {
-          activeStreamCloseRef.current = null;
-          setIsRunning(false);
-          setStatus('completed');
-          try {
-            const finalRes = await getPipelineResult(res.run_id);
-            if (finalRes && finalRes.result) {
-              setCurrentResult(finalRes.result);
-              // Adopt the backend's canonical run id so the console header
-              // matches the summary/downloads (the two ids alias the same run).
-              if (finalRes.result.run_id) setRunId(finalRes.result.run_id);
-            } else {
-              // Backend may still be wrapping up — retry shortly
-              setTimeout(async () => {
-                try {
-                  const retryRes = await getPipelineResult(res.run_id);
-                  if (retryRes?.result) setCurrentResult(retryRes.result);
-                } catch (re) {
-                  console.error('Retry get result failed', re);
-                }
-              }, 600);
-            }
-          } catch (e) {
-            console.error('Failed to get final result', e);
-          }
-        }
-      );
-      activeStreamCloseRef.current = unsubscribe;
+      sessionStorage.setItem('aads_run', res.run_id);
+      followRun(res.run_id);
     } catch (err) {
       setError(err.message || 'Failed to start pipeline');
       setIsRunning(false);
@@ -174,9 +139,34 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
     }
   };
 
-  const bestMetric = currentResult?.best_metrics
-    ? Object.values(currentResult.best_metrics)[0]
-    : null;
+  const followRun = (id) => {
+    setRunId(id);
+    setIsRunning(true);
+    setStatus('running');
+    const fail = (message) => {
+      setCheckpoint(null);
+      setError(message);
+      setStatus('error');
+      setIsRunning(false);
+    };
+    activeStreamCloseRef.current = subscribeToPipelineStream(id,
+      message => setLogs(prev => [...prev, message]), fail,
+      async () => {
+        try {
+          const data = await getPipelineResult(id);
+          if (!data.result) return fail(data.error || 'Missing result');
+          setCheckpoint(null);
+          setCurrentResult(data.result);
+          setIsRunning(false);
+          setStatus('completed');
+        } catch (e) { fail(e.message); }
+      }, setCheckpoint);
+    getPipelineResult(id).then(data => {
+      if (data.status === 'waiting') setCheckpoint(data.checkpoint);
+    }).catch(() => {});
+  };
+
+  const bestMetric = currentResult?.best_metrics?.[currentResult?.selection_metric];
 
   return (
     <>
@@ -187,7 +177,7 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
           Launch a <span className="gradient-ink">full ML lifecycle</span> from one objective
         </h1>
         <p className="page-lede">
-          Transform a raw tabular dataset and a natural-language goal into a production-ready,
+          Transform a raw tabular dataset and a natural-language goal into a
           reproducible machine-learning project — profiled, cleaned, benchmarked and packaged by a
           team of specialist agents.
         </p>
@@ -318,6 +308,24 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
           </div>
 
           <div style={{ marginBottom: 18 }}>
+            <label className="field-label" htmlFor="workflow">Processing mode</label>
+            <select id="workflow" className="select" value={workflow} onChange={e => setWorkflow(e.target.value)}>
+              <option value="">General AutoML (up to 2 GiB)</option>
+              <option value="numeric">Streaming numeric regression</option>
+              <option value="h">Forecast hourly event counts</option>
+              <option value="D">Forecast daily event counts</option>
+            </select>
+            {(workflow || dataFile?.size >= 64 * 1024 ** 2) && <div className="field-hint">
+              {workflow ? 'Streaming modes use local Arrow batches for CSV or Parquet.' : 'Large files are scanned in batches. AutoML uses a reproducible working set, preserving the latest timestamps for forecasts.'}
+            </div>}
+          </div>
+          {workflow === 'numeric' && <div style={{ marginBottom: 18 }}>
+            <label className="field-label">Numeric predictors, separated by commas
+              <input className="input" value={inputs} onChange={e => setInputs(e.target.value)} />
+            </label>
+            <div className="field-hint">Rows split in file order. Choose only inputs known before the outcome.</div>
+          </div>}
+          {!events && <div style={{ marginBottom: 18 }}>
             <label className="field-label" htmlFor="target-col">Target column</label>
             <input
               id="target-col"
@@ -327,9 +335,20 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
               onChange={(e) => setTargetCol(e.target.value)}
               placeholder="Auto-detect (e.g. churn, label, price)"
             />
-            <div className="field-hint">Leave blank and the Profiler agent will infer the target automatically.</div>
-          </div>
+            {!workflow && <div className="field-hint">Leave blank to infer the target automatically.</div>}
+          </div>}
 
+          {(events || (!workflow && /forecast|time series|future trends/i.test(objective))) && (
+            <div style={{ marginBottom: 18 }}>
+              <label className="field-label">Time column
+                <input className="input" value={timeColumn} placeholder={events ? "Required event timestamp" : "Auto-detect date or time"} onChange={e => setTimeColumn(e.target.value)} />
+              </label>
+              <label className="field-label">Future periods
+                <input className="input" type="number" min="0" max="4096" value={horizon} onChange={e => setHorizon(e.target.value)} />
+              </label>
+              <div className="field-hint">{events ? "One event per row. Empty intervals count as zero." : "Use regular timestamps. Set 0 to evaluate supplied predictors only."}</div>
+            </div>
+          )}
           {modeNotice && (
             <div className="notice notice-sand" style={{ marginBottom: 14 }}>
               <Icon name="info" size={16} />
@@ -341,7 +360,7 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
             className="btn btn-primary btn-lg btn-pill"
             style={{ width: '100%' }}
             onClick={handleLaunch}
-            disabled={isRunning || !dataFile}
+            disabled={isRunning || !dataFile || (workflow === 'numeric' && (!inputs.trim() || !targetCol.trim())) || (events && !timeColumn.trim())}
           >
             {isRunning ? (
               <>
@@ -359,7 +378,7 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
             )}
           </button>
 
-          {!dataFile && (
+          {!dataFile && !isRunning && (
             <div className="field-hint" style={{ textAlign: 'center', marginTop: 10 }}>
               Select a dataset in Step 1 to enable launch.
             </div>
@@ -367,6 +386,14 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
         </Card>
       </section>
 
+      {checkpoint && <Card>
+        <p>{checkpoint}</p>
+        {[true, false].map(accepted => <button key={String(accepted)} className="btn btn-secondary"
+          onClick={async () => {
+            try { await approveRun(runId, accepted); setCheckpoint(null); }
+            catch (e) { setError(e.message); }
+          }}>{accepted ? 'Approve' : 'Decline'}</button>)}
+      </Card>}
       {/* ---- Live console ---- */}
       {(isRunning || logs.length > 0 || error) && (
         <PipelineConsole
@@ -393,16 +420,30 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
             </a>
           </div>
 
+          {currentResult.scan_summary?.source_rows && <p>Scanned {currentResult.scan_summary.source_rows.toLocaleString()} rows · Profile {currentResult.scan_summary.working_rows.toLocaleString()} ({currentResult.scan_summary.selection}) {currentResult.scan_summary.refit_rows && <> · Full fit {currentResult.scan_summary.refit_rows.toLocaleString()} rows</>}</p>}
+          {currentResult.selection_metric && <p>Independent test metrics · {Object.entries(currentResult.test_metrics || {}).map(([k,v]) => k.toUpperCase() + " " + v).join(" · ")}</p>}
+          {currentResult.baseline_rmse != null && <p>Last-value baseline RMSE · {currentResult.baseline_rmse}</p>}
+          {currentResult.rolling && <p>Rolling {currentResult.rolling.horizon}-step RMSE · {currentResult.rolling.rmse} · Last value {currentResult.rolling.baseline_rmse}</p>}
+          {currentResult.rolling?.calendar_rmse != null && (
+            <p>Calendar model RMSE · {currentResult.rolling.calendar_rmse} ({currentResult.rolling.calendar_model})</p>
+          )}
+          {currentResult.test_metrics?.rmse > currentResult.rolling?.calendar_rmse && (
+            <p role="alert" className="notice notice-sand">The calendar model had lower error across the full holdout. Review the forecast horizon before using these predictions.</p>
+          )}
+          {currentResult.warning && <p role="alert" className="notice notice-sand">{currentResult.warning}</p>}
+          {currentResult.forecast && <a href={getFileDownloadUrl(currentResult.run_id, currentResult.forecast.file)}>
+            Download {currentResult.forecast.horizon}-period forecast (CSV)
+          </a>}
           <div className="stat-hud">
             <Card className="stat-item" jade>
-              <div className="stat-label">Best Performing Model</div>
+              <div className="stat-label">Analysis method</div>
               <div className="stat-value jade" style={{ fontSize: 'var(--text-lg)' }}>
                 {currentResult.best_model_name || '—'}
               </div>
             </Card>
 
             <Card className="stat-item">
-              <div className="stat-label">Primary Metric Score</div>
+              <div className="stat-label">Validation {currentResult.selection_metric?.toUpperCase()}</div>
               <div className="stat-value ember">
                 {bestMetric != null
                   ? typeof bestMetric === 'number'
@@ -413,14 +454,14 @@ export function Dashboard({ settings, setSettings, onOpenSettings, currentResult
             </Card>
 
             <Card className="stat-item">
-              <div className="stat-label">Models Exported</div>
-              <div className="stat-value">{currentResult.top_models?.length || 4}</div>
+              <div className="stat-label">Ranked models</div>
+              <div className="stat-value">{currentResult.top_models?.length || 0}</div>
             </Card>
 
             <Card className="stat-item">
-              <div className="stat-label">Data Health Score</div>
+              <div className="stat-label">{currentResult.quality_label || 'Data Health Score'}</div>
               <div className="stat-value">
-                {currentResult.data_quality_score != null ? `${currentResult.data_quality_score}/100` : '98/100'}
+                {currentResult.data_quality_score != null ? `${currentResult.data_quality_score}/100` : 'Unavailable'}
               </div>
             </Card>
           </div>

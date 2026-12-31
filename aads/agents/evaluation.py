@@ -43,6 +43,8 @@ class EvaluationAgent:
         X_test: pd.DataFrame,
         y_test: pd.Series,
         state: RunState,
+        cross_validation=None,
+        last_observation=None,
     ) -> dict[str, Any]:
         """Evaluate the model on holdout test data and save diagnostic visualizations.
 
@@ -57,19 +59,23 @@ class EvaluationAgent:
             Dictionary containing evaluation metrics and diagnostics.
         """
         task_type = state.task_type or TaskType.CLASSIFICATION
+        if task_type == TaskType.FORECASTING:
+            task_type = TaskType.REGRESSION
         logger.info("evaluation_agent_start", run_id=state.run_id, model=model_name)
 
         y_pred = np.asarray(model.predict(X_test)).ravel()
         y_test_arr = np.asarray(y_test.values if hasattr(y_test, "values") else y_test).ravel()
         report: dict[str, Any] = {
             "model_name": model_name,
-            "task_type": task_type.value,
+            "task_type": (state.task_type or task_type).value,
             "test_samples": len(y_test_arr),
             "metrics": {},
             "diagnostics": {},
             "generated_charts": [],
         }
 
+        if cross_validation is not None:
+            report["training_cross_validation"] = cross_validation
         eval_dir: Optional[Path] = None
         if self.artifact_manager:
             eval_dir = self.artifact_manager.get_path("visualizations") / "model_evaluation"
@@ -85,6 +91,11 @@ class EvaluationAgent:
             r2 = float(1.0 - (ss_res / (ss_tot + 1e-9)))
 
             report["metrics"] = {"rmse": round(rmse, 4), "mae": round(mae, 4), "r2": round(r2, 4)}
+            if last_observation is not None:
+                naive = float(np.sqrt(np.mean((y_test_arr - last_observation) ** 2)))
+                report["baseline_rmse"] = round(naive, 4)
+                if rmse >= naive or r2 <= 0:
+                    report["warning"] = "Weak holdout forecast. Review against the last-value baseline before use."
             report["diagnostics"]["mean_residual"] = round(float(np.mean(residuals)), 4)
             report["diagnostics"]["residual_std"] = round(float(np.std(residuals)), 4)
 
@@ -117,21 +128,25 @@ class EvaluationAgent:
 
         # 2. Classification Diagnostics
         else:
-            # Reconcile label types if y_test is string and y_pred is integer indices (e.g. from XGBoost/CatBoost)
-            y_eval_pred = y_pred
-            if (pd.api.types.is_object_dtype(y_test) or pd.api.types.is_string_dtype(y_test)) and np.issubdtype(np.array(y_pred).dtype, np.number):
-                sorted_classes = np.sort(np.unique(y_test))
-                if hasattr(model, "classes_") and (pd.api.types.is_object_dtype(model.classes_) or pd.api.types.is_string_dtype(model.classes_)):
-                    class_map = {i: c for i, c in enumerate(model.classes_)}
-                else:
-                    class_map = {i: c for i, c in enumerate(sorted_classes)}
-                y_eval_pred = np.array([class_map.get(int(p), str(p)) for p in y_pred])
-
-            acc = float(np.mean(y_eval_pred.ravel() == y_test_arr))
-            report["metrics"] = {"accuracy": round(acc, 4)}
+            from sklearn.metrics import f1_score
+            classes = getattr(model, "aads_classes_", None)
+            y_eval_pred = classes[y_pred.astype(int)] if classes is not None else y_pred
+            labels = classes if classes is not None else np.unique(y_test_arr)
+            acc = float(np.mean(y_eval_pred == y_test_arr))
+            average = "binary" if len(labels) == 2 else "weighted"
+            kwargs = {"pos_label": labels[-1]} if average == "binary" else {}
+            f1 = f1_score(y_test_arr, y_eval_pred, average=average, zero_division=0, **kwargs)
+            report["metrics"] = {"accuracy": round(acc, 4), "f1": round(float(f1), 4)}
+            report["diagnostics"]["labels"] = labels.tolist()
+            majority = max(np.mean(y_test_arr == label) for label in labels)
+            report["diagnostics"]["majority_share"] = round(float(majority), 4)
+            if acc <= majority:
+                report["warning"] = (
+                    f"Holdout accuracy does not exceed the largest class share ({majority:.1%}). "
+                    "Review per-class errors before use."
+                )
 
             # Generate Confusion Matrix
-            labels = np.unique(y_test)
             try:
                 cm = confusion_matrix(y_test, y_eval_pred, labels=labels)
             except Exception:
@@ -187,7 +202,7 @@ class EvaluationAgent:
                     description=f"Model evaluation report for {model_name}",
                 )
             except Exception as e:
-                logger.warning("evaluation_report_save_failed", error=str(e))
+                raise RuntimeError("evaluation_report_save_failed") from e
 
         # Log decision
         state.add_decision(
