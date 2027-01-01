@@ -34,7 +34,7 @@ The [real-data integration tests](../aads/tests/integration/test_real_data.py) u
 |---|---|---|
 | Wisconsin breast cancer, 569 rows | Classification via Polars | Logistic regression, accuracy 0.9649, F1 0.9718 for label 1 (benign) |
 | Diabetes, 442 rows | Regression via DuckDB | Ridge, RMSE 53.4546, R² 0.4607 |
-| Matplotlib Stocks.csv, 390 month-start IBM observations | Forecasting via pandas | LocalLevel with calendar fallback, fixed-origin RMSE 14.7537 and R² −0.8690. Rolling RMSE 13.5647 across seven blocks. See the [forecast comparison](load-test.md#demand-forecasting) |
+| Matplotlib Stocks.csv, 390 month-start IBM observations | Forecasting via pandas | LocalLevel with calendar and recent level fallback, fixed-origin RMSE 13.1877 and R² −0.4933. Rolling RMSE 13.5647 across seven blocks. See the [forecast comparison](load-test.md#two-fleet-benchmark) |
 | Iris, 150 rows | Descriptive, clustering and anomaly detection | Forced large-file mode for clustering and anomaly detection. 80 rows retained before cleaning and 150 assignments verified for each |
 
 These are software verification fixtures. The forecast received a weak-performance warning. The unsupervised scores and flags do not establish ground-truth accuracy.

@@ -45,7 +45,8 @@ def test_calendar_anchor():
     model = clone(model).fit(x, y)
     predicted = pickle.loads(pickle.dumps(model)).predict(x)
     np.testing.assert_array_equal(predicted[:2], [10, 10])
-    assert 2.5 < predicted[-1] < 3
+    # The calendar predicts 2.5 and the last two blocks average 5.
+    assert predicted[-1] == pytest.approx(3.75 + (10 - 3.75) * np.exp(-3))
     rolling, _ = rolling_predictions(model, y, x, np.arange(8), 2)
     np.testing.assert_array_equal(rolling, [10, 10, 0.5, 0.5, 2.5, 2.5, 4.5, 4.5])
 
@@ -72,6 +73,42 @@ def test_rare_class_first_alphabetically():
         "LogisticRegression", x, y, x, y, TaskType.CLASSIFICATION
     )
     assert model.aads_classes_.tolist() == ["normal", "alert"]
-    assert model.class_weight == "balanced"
+    assert model.estimator.class_weight == "balanced"
     assert predicted[0] == "alert"
     assert scores["recall"] == 1
+
+
+def test_recall_cutoff_is_frozen_for_test():
+    from aads.tools.ml.threshold import binary_scores
+
+    counts = np.zeros((2, 10001), dtype=int)
+    counts[0, [10, 3000, 9000]] = [990, 10, 0]
+    counts[1, [10, 3000, 9000]] = [0, 4, 6]
+    default, _ = binary_scores(counts)
+    rare, threshold = binary_scores(counts, rare=True)
+    assert rare["recall"] > default["recall"]
+    assert rare["f1"] >= 0.8 * default["f1"]
+    counts[0, 3000] = 300
+    test, cutoff = binary_scores(counts, threshold, rare=True)
+    assert cutoff == threshold
+    assert test["precision"] < rare["precision"]
+
+
+def test_robust_and_recent_profiles():
+    history = np.tile([5.0, 10.0], 8)
+    history[0] = 500
+    med = HistoryForecaster("SeasonalMedian", 2).fit(None, history)
+    np.testing.assert_array_equal(med.predict(range(4)), [5, 10, 5, 10])
+    history[-2:] += 10
+    recent = HistoryForecaster("RecentSeasonal", 2).fit(None, history)
+    assert recent.predict(range(1))[0] > 7.5
+
+
+def test_elapsed_time_replays_raw_timestamps():
+    from aads.agents.full_fit import BatchModel
+
+    dates = pd.date_range("2023-01-01", periods=2)
+    frame = pd.DataFrame({"start": dates, "end": dates + pd.Timedelta(seconds=37)})
+    model = BatchModel(frame, list(frame))
+    model.elapsed_time = True
+    np.testing.assert_array_equal(model.encode(frame.astype(str))[:, -1], [37, 37])

@@ -26,6 +26,7 @@ export function Leaderboard({ result }) {
         training_time: m.training_time,
         accuracy: m.metrics?.accuracy,
         f1: m.metrics?.f1,
+        f2: m.metrics?.f2,
         precision: m.metrics?.precision,
         recall: m.metrics?.recall,
         roc_auc: m.metrics?.roc_auc,
@@ -34,7 +35,7 @@ export function Leaderboard({ result }) {
 
   const allCandidates = rawCandidates;
 
-  const metricKeys = ['accuracy', 'f1', 'precision', 'recall', 'roc_auc', 'rmse', 'mae', 'r2', 'silhouette'].filter(
+  const metricKeys = ['accuracy', 'f1', 'f2', 'precision', 'recall', 'roc_auc', 'rmse', 'mae', 'r2', 'silhouette'].filter(
     (key) => allCandidates.some((c) => c[key] !== undefined && c[key] !== null)
   );
 

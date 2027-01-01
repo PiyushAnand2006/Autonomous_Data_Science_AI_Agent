@@ -58,9 +58,21 @@ def test_origin_isolation():
     recent = np.arange(80.0)
     test = np.arange(12.0)
     future = pd.DataFrame({"step": test})
-    for kind in ["SeasonalMean", "DampedSeasonal", "AutoRidge", "LocalLevel", "LastValue"]:
+    for kind in [
+        "SeasonalMean",
+        "SeasonalMedian",
+        "RecentSeasonal",
+        "DampedSeasonal",
+        "AutoRidge",
+        "LocalLevel",
+        "LastValue",
+    ]:
         model = HistoryForecaster(
-            kind, 7 if kind in ("SeasonalMean", "DampedSeasonal", "AutoRidge") else 1
+            kind,
+            7
+            if kind
+            in ("SeasonalMean", "SeasonalMedian", "RecentSeasonal", "DampedSeasonal", "AutoRidge")
+            else 1,
         ).fit(None, recent)
         before, baseline = rolling_predictions(model, recent, future, test, 4)
         changed = test.copy()

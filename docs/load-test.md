@@ -4,7 +4,36 @@
 
 The source was the [New York City Taxi and Limousine Commission yellow trip records](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) for January through April 2023. Four Parquet files contained 12,672,737 rows. Filtering to pickup timestamps in each file's stated month removed 387 records. All 19 columns were preserved in the 1,376,332,536-byte CSV (1.376 GB or 1.282 GiB). No padding, duplication or upsampling was used.
 
-## Full-data training and two-hour soak
+## Two-fleet benchmark
+
+The second dataset used the same TLC archive's green taxi records for January through August 2016. Filtering by each file's pickup month produced 11,598,224 records in a 1,223,841,136-byte CSV. The 2023 yellow and 2016 green files are distinct trip populations from the same city.
+
+Six accounts uploaded their files in 53.06 seconds. Two HTTPS workers ran classification, event forecasting, regression, clustering, anomaly detection, descriptive analysis and streaming regression on each dataset. All 14 jobs completed. The final run recorded 2,018 active seconds and 2,118.11 wall seconds from submission through archive verification. Of 28,353 authenticated account probes, none failed or required a retry. The p95 was 172 ms and the maximum was 550 ms. Peak sampled worker and child RSS was 4,831 MiB. These are local account-read latencies, not training times.
+
+The harness checked account isolation, notebook executions, summaries, model downloads, report metrics, event counts, forecast lengths, and full-source assignment counts. The two regression archives contained 45 members each. Both archived CSVs matched their respective inputs by SHA-256. Temporary uploads and run directories, both converted CSVs and all 12 Parquet downloads were deleted.
+
+The first attempt stopped after eight jobs when a connection closed. The next completed all jobs but six account checks timed out, preventing the archive check. The final harness records a single retry for interrupted reads and verifies archives independently of probe failures. Job submissions are never retried. The cause of the earlier timeouts was not established.
+
+| Held-out measurement | Yellow | Green |
+|---|---:|---:|
+| Store and forward recall | 13.60% | 20.43% |
+| Precision | 11.86% | 5.48% |
+| F1 | 0.1267 | 0.0865 |
+| F2 | 0.1321 | 0.1322 |
+| Classifier refit rows | 12,345,481 | 11,598,224 |
+| Fare regression R² | 0.9623 | 0.8949 |
+| Hourly demand, eight-week mean R² | 0.9711 | 0.8939 |
+| Selected forecast, fixed-origin R² | 0.9716 | 0.9254 |
+| Fixed-origin RMSE | 424.5696 | 221.7041 |
+| Rolling RMSE, 336-hour blocks | 408.8234 | 180.0054 |
+
+The forecast reference repeats the mean of the last eight complete weeks before each test boundary. The selected models used an eight-week median for yellow and a recency-weighted four-week profile for green. Single-origin scores cover the last 576 and 1,171 hours respectively. The two 336-hour future exports have no known outcomes. The selected models were chosen using training and validation data.
+
+On the same yellow partition as the earlier soak, recall increased by 4.33 percentage points while precision fell from 42.68% to 11.86% and F1 fell from 0.1523 to 0.1267. These classifiers miss most positives and generate many false alarms. During development an earlier attempt allowed thresholds retaining 70% of peak validation F1. After observing the precision loss, we tightened this to 80%, added a 96-round checkpoint and included elapsed time for paired timestamps. These holdouts have been inspected across iterations. Validate on a new period before deployment and exclude inputs unavailable at prediction time.
+
+On the same 78-month IBM holdout, long-range calendar shrinkage moved R² from −0.0293 to 0.0006 and RMSE from 10.9489 to 10.7882 on the large-file path. The in-memory forecaster moved from −0.8690 to −0.4933. Neither result establishes useful forecasting skill.
+
+## Earlier full-data training and two-hour soak
 
 Six separate accounts uploaded the same CSV concurrently in 103.38 seconds. Two local HTTPS workers processed seven initial jobs, followed by two more every ten active minutes. All 29 jobs completed. The timer recorded 7,200 active seconds. Wall time from job submission through ZIP verification was 7,945.67 seconds, including a host pause. The harness caps the time counted per monitoring loop at five seconds. This was a local test with a pause, not a continuous public-network benchmark.
 
@@ -77,7 +106,7 @@ All trips contributed to 2,880 hourly pickup counts. The original timestamps are
 
 Single-origin seasonal RMSE was 12.9% below the calendar control. Test R² was 0.9711. The rolling evaluation reveals each block of actual counts only after predicting it. It evaluates a different operating schedule. The subsequent 24 future predictions have no known outcomes in this dataset.
 
-## Long-range verification
+## Earlier long-range verification
 
 On the same 390 monthly IBM observations, 12-step rolling validation selected LocalLevel. Beyond the validated block it now fades toward the calendar regressor selected on validation. On the 78-month single-origin test, RMSE moved from 19.6992 to 14.7537, a 25.1% reduction. R² remained negative at −0.8690. The standalone calendar model scored 13.5637. Across seven rolling blocks RMSE was unchanged at 13.5647 versus 14.0436 for persistence.
 
@@ -92,6 +121,8 @@ python -m aads.scripts.prepare_tlc /path/to/disposable-directory
 python -m aads.scripts.load_test /path/to/disposable-directory/trips.csv
 python -m aads.scripts.sustained /path/to/disposable-directory/trips.csv
 python -m aads.scripts.sustained /path/to/disposable-directory/trips.csv --soak
+python -m aads.scripts.prepare_tlc /path/to/disposable-directory --green
+python -m aads.scripts.sustained /path/to/disposable-directory/trips.csv --green
 ```
 
-Reserve at least 65 GiB free for the optional six-user soak, including temporary files and all raw snapshots. The load test manages temporary certificates, database, uploads and outputs. It leaves caller-supplied source data alone. The separate upload-boundary test uses synthetic files and does not contribute to the measurements above.
+For the last two commands, also place `green_tripdata_2016-01.parquet` through `green_tripdata_2016-08.parquet` in the disposable directory using the same TLC URL pattern. Reserve at least 65 GiB free for the optional six-user soak or 40 GiB for the two-fleet test, including temporary files and all raw snapshots. The load test manages temporary certificates, database, uploads and outputs. It leaves caller-supplied source data alone. The separate upload-boundary test uses synthetic files and does not contribute to the measurements above.

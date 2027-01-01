@@ -16,6 +16,7 @@ from sklearn.metrics import confusion_matrix
 from aads.agents.stream_regression import metrics
 from aads.core.schemas import ArtifactType, ExperimentRecord, TaskType
 from aads.tools.processing.large import source
+from aads.tools.ml.threshold import binary_scores, histogram
 
 
 class SeasonalLevel:
@@ -67,13 +68,18 @@ class BatchModel:
         ]
         self.classes_ = None
         self.threshold = 0.5
+        self.rare = False
+        self.level_weight = 0.0
+        self.elapsed_time = False
 
     def encode(self, frame):
         cols = []
+        times = []
         for c in self.features:
             s = frame[c]
             if c in self.dates:
                 t = pd.to_datetime(s, utc=True, errors="coerce")
+                times.append(t)
                 cols.extend(
                     [t.dt.year, t.dt.month, t.dt.day, t.dt.dayofweek, t.dt.hour, t.dt.minute]
                 )
@@ -82,30 +88,24 @@ class BatchModel:
                 cols.append(pd.util.hash_pandas_object(s.astype("string"), index=False) % 2**23)
             else:
                 cols.append(pd.to_numeric(s, errors="coerce"))
+        if getattr(self, "elapsed_time", False):
+            cols.append((times[1] - times[0]).dt.total_seconds())
         x = np.column_stack([v.to_numpy(dtype=np.float32, na_value=np.nan) for v in cols])
         x[~np.isfinite(x)] = np.nan
         return x
 
+    def predict_encoded(self, x, rounds):
+        p = self.booster.predict(x, num_iteration=rounds, num_threads=1)
+        if getattr(self, "level_weight", 0):
+            p = (1 - self.level_weight) * p + self.level_weight * self.level
+        return p
+
     def predict(self, frame):
-        p = self.booster.predict(self.encode(frame), num_iteration=self.rounds, num_threads=1)
+        p = self.predict_encoded(self.encode(frame), self.rounds)
         if self.classes_ is None:
             return p
         labels = (p >= self.threshold).astype(int) if p.ndim == 1 else p.argmax(axis=1)
         return self.classes_[labels]
-
-
-def binary_scores(hist, threshold=None):
-    # Cumulative counts allow tuning F1 without retaining validation probabilities.
-    fp, tp = np.cumsum(hist[:, ::-1], axis=1)[:, ::-1]
-    negatives, positives = hist.sum(axis=1)
-    f1 = 2 * tp / np.maximum(1, positives + tp + fp)
-    i = int(f1.argmax()) if threshold is None else round(threshold * 10000)
-    return dict(
-        f1=float(f1[i]),
-        precision=float(tp[i] / max(1, tp[i] + fp[i])),
-        recall=float(tp[i] / max(1, positives)),
-        accuracy=float((tp[i] + negatives - fp[i]) / hist.sum()),
-    ), i / 10000
 
 
 def score(model, x, y, rounds, threshold=None):
@@ -115,20 +115,18 @@ def score(model, x, y, rounds, threshold=None):
     stats = np.zeros(5)
     for i in range(0, len(y), 65536):
         actual = y[i : i + 65536].astype(float)
-        p = model.booster.predict(x[i : i + 65536], num_iteration=rounds, num_threads=1)
+        p = model.predict_encoded(x[i : i + 65536], rounds)
         if not np.isfinite(p).all():
             raise ValueError("Non-finite batch predictions")
         if k == 2:
-            bins = np.floor(p * 10000).astype(int)
-            for label in range(2):
-                hist[label] += np.bincount(bins[actual == label], minlength=10001)
+            hist += histogram(actual, p)
         elif k:
             cm += confusion_matrix(actual, p.argmax(axis=1), labels=np.arange(k))
         else:
             err = actual - p
             stats += [len(actual), actual.sum(), actual @ actual, np.abs(err).sum(), err @ err]
     if k == 2:
-        return binary_scores(hist, threshold)
+        return binary_scores(hist, threshold, model.rare)
     if k:
         f1 = 2 * cm.diagonal() / np.maximum(1, cm.sum(axis=0) + cm.sum(axis=1))
         return dict(
@@ -163,6 +161,7 @@ def run(path, frame, config, state, artifacts, notify):
     ):
         raise ValueError("Need usable predictors and three nonempty partitions")
     model = BatchModel(frame, features)
+    model.elapsed_time = classification and len(model.dates) == 2
     width = model.encode(frame.iloc[:1]).shape[1]
     rows = state.scan_summary["source_rows"]
     classes = {}
@@ -171,7 +170,10 @@ def run(path, frame, config, state, artifacts, notify):
     notify("[PREPROCESSING] Partitioning every labeled observation on disk")
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as maps:
         root = Path(tmp)
-        if shutil.disk_usage(root).free < rows * (width + 1) * (8 if horizon else 4) + 128 * 1024**2:
+        if (
+            shutil.disk_usage(root).free
+            < rows * (width + 1) * (8 if horizon else 4) + 128 * 1024**2
+        ):
             raise ValueError("Insufficient scratch space for full training")
         with source(path) as data, ExitStack() as streams:
             files = [
@@ -262,6 +264,7 @@ def run(path, frame, config, state, artifacts, notify):
                     "A class has no training examples. Change the seed or supply more labels."
                 )
             if len(classes) == 2:
+                model.rare = bool(freq.min() < 0.1 * freq.sum())
                 params.update(
                     objective="binary",
                     boost_from_average=False,
@@ -276,27 +279,39 @@ def run(path, frame, config, state, artifacts, notify):
             model.classes_ = np.array(sorted(classes, key=classes.get))
         flip = classification and len(classes) == 2 and freq[0] < freq[1]
 
+        if horizon:
+            from aads.tools.ml.forecast import season_length
+
+            period = season_length(frame[timestamp])
+
         def train(x, y, rounds):
+            if horizon and horizon > period and len(y) >= 2 * period:
+                # Shrink long calendar extrapolations when phases vary across seasons.
+                cycles = min(8, len(y) // period)
+                recent = y[-cycles * period :].reshape(cycles, period).astype(float)
+                centered = recent - recent.mean(axis=1, keepdims=True)
+                strength = centered.mean(axis=0).var() / max(centered.var(), 1e-12)
+                model.level = float(recent[-2:].mean())
+                model.level_weight = 0.5 * (1 - np.clip(strength, 0, 1))
             dataset = lgb.Dataset(x, label=y, params=params)
             booster = lgb.train(params, dataset, num_boost_round=rounds)
             if dataset.num_data() != len(y):
                 raise ValueError("Incomplete training")
             return booster
 
-        notify(f"[ML EXPERIMENT] Fitting {counts[0]:,} rows, validating two boosting checkpoints")
+        checkpoints = (16, 48, 96) if model.rare else (16, 48)
+        notify(
+            f"[ML EXPERIMENT] Fitting {counts[0]:,} rows, validating {len(checkpoints)} boosting checkpoints"
+        )
         start = time.monotonic()
-        model.booster = train(mapped("0x"), train_y, 48)
+        model.booster = train(mapped("0x"), train_y, checkpoints[-1])
         elapsed = time.monotonic() - start
         vx, vy = mapped("1x"), mapped("1y")
-        candidates = [(n, *score(model, vx, 1 - vy if flip else vy, n)) for n in (16, 48)]
-        if horizon:
-            from aads.tools.ml.forecast import season_length
-
-            period = season_length(frame[timestamp])
-            if len(train_y) >= 2 * period:
-                seasonal = SeasonalLevel(period).fit(train_y)
-                candidates.append((0, seasonal.evaluate(vy), None))
-        metric = "f1" if classification else "rmse"
+        candidates = [(n, *score(model, vx, 1 - vy if flip else vy, n)) for n in checkpoints]
+        if horizon and len(train_y) >= 2 * period:
+            seasonal = SeasonalLevel(period).fit(train_y)
+            candidates.append((0, seasonal.evaluate(vy), None))
+        metric = ("f2" if model.rare else "f1") if classification else "rmse"
         candidates.sort(key=lambda c: c[1][metric], reverse=classification)
         rounds, validation, threshold = candidates[0]
         model.rounds, model.threshold = rounds, threshold
@@ -304,10 +319,10 @@ def run(path, frame, config, state, artifacts, notify):
         if horizon:
             # Move the forecast origin to the test boundary after validation selection.
             def history(kind):
-                with (root/f"origin{kind}").open("wb") as stream:
-                    for i in (0,1):
-                        with (root/f"{i}{kind}").open("rb") as part:
-                            shutil.copyfileobj(part,stream)
+                with (root / f"origin{kind}").open("wb") as stream:
+                    for i in (0, 1):
+                        with (root / f"{i}{kind}").open("rb") as part:
+                            shutil.copyfileobj(part, stream)
                 return mapped(f"origin{kind}")
 
             if rounds:
@@ -400,7 +415,7 @@ def run(path, frame, config, state, artifacts, notify):
             f"Accuracy does not exceed majority share {majority:.2%}. Review precision and recall."
         )
     positive = (
-        f" Positive class {model.classes_[1]}, validation threshold {model.threshold}."
+        f" Positive class {model.classes_[1]}, validation {metric.upper()} threshold {model.threshold}."
         if len(classes) == 2
         else ""
     )

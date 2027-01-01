@@ -96,10 +96,10 @@ class MLExperimentAgent:
         # Additional preset candidates for AI runs.
         ai_model_params: dict[str, dict[str, Any]] = {}
         if state.task_type == TaskType.FORECASTING and self.config.forecast_horizon and candidate_models is None:
-            from aads.tools.ml.forecast import season_length
+            from aads.tools.ml.forecast import HISTORY_METHODS, SEASONAL_METHODS, season_length
             period = season_length(forecast_times) if forecast_times is not None else 1
-            models_to_run.extend(["LastValue", "LocalLevel", "SeasonalMean", "DampedSeasonal", "AutoRidge"])
-            for name in ("SeasonalMean", "DampedSeasonal", "AutoRidge"):
+            models_to_run.extend(HISTORY_METHODS)
+            for name in SEASONAL_METHODS:
                 ai_model_params[name] = {"period": period}
         if getattr(self.config, "execution_mode", "local") == "ai":
             if task_type == TaskType.CLASSIFICATION:
@@ -181,6 +181,7 @@ class MLExperimentAgent:
                                 fitted_model.calendar = self.calendar_control["model"]
                                 fitted_model.calendar_ = fitted_model.calendar
                                 fitted_model.horizon = min(self.config.forecast_horizon, season_length(forecast_times))
+                                fitted_model.level_ = np.asarray(y_train)[-2*fitted_model.horizon:].mean()
                         predicted, _ = rolling_predictions(fitted_model, y_train, X_eval, y_eval, self.config.forecast_horizon)
                         residual = np.asarray(y_eval).ravel() - predicted
                         mse = float(np.mean(residual**2))
@@ -231,6 +232,8 @@ class MLExperimentAgent:
         ranked_top = rank_models(raw_results, task_type=task_type, top_k=num_top_models)
         if candidate_models is None and (len(models_to_run) > initial_count or "replanning" not in state.completed_phases):
             ReplanningAgent(self.config).run({"metrics": ranked_top[0]["metrics"]}, state, current_iteration=2)
+        if ranked_top and all("f2" in r["metrics"] for r in raw_results):
+            primary_metric = "f2"
         self.top_models = ranked_top
         if forecast_times is not None and self.config.forecast_horizon:
             from aads.tools.ml.forecast import HistoryForecaster
@@ -242,7 +245,7 @@ class MLExperimentAgent:
                 model = item["model"]
                 if isinstance(model, HistoryForecaster) and model.calendar is not None:
                     item["selection_reason"] += (
-                        f" Beyond {model.horizon} steps, fade toward {self.calendar_control['model_name']}."
+                        f" Beyond {model.horizon} steps, blend the recent level with {self.calendar_control['model_name']}."
                     )
 
         best_model = ranked_top[0]["model"] if ranked_top else None

@@ -137,6 +137,12 @@ class EvaluationAgent:
             kwargs = {"pos_label": labels[-1]} if average == "binary" else {}
             f1 = f1_score(y_test_arr, y_eval_pred, average=average, zero_division=0, **kwargs)
             report["metrics"] = {"accuracy": round(acc, 4), "f1": round(float(f1), 4)}
+            if average == "binary":
+                from sklearn.metrics import precision_score, recall_score, fbeta_score
+                report["metrics"].update(
+                    precision=round(float(precision_score(y_test_arr, y_eval_pred, zero_division=0, **kwargs)),4),
+                    recall=round(float(recall_score(y_test_arr, y_eval_pred, zero_division=0, **kwargs)),4),
+                    f2=round(float(fbeta_score(y_test_arr, y_eval_pred, beta=2, zero_division=0, **kwargs)),4))
             report["diagnostics"]["labels"] = labels.tolist()
             majority = max(np.mean(y_test_arr == label) for label in labels)
             report["diagnostics"]["majority_share"] = round(float(majority), 4)

@@ -11,6 +11,7 @@ from typing import Any, Optional
 import numpy as np
 import pandas as pd
 from sklearn.cluster import DBSCAN, KMeans
+from aads.tools.ml.forecast import HISTORY_METHODS
 from sklearn.ensemble import (
     AdaBoostClassifier,
     AdaBoostRegressor,
@@ -136,7 +137,7 @@ def _instantiate_model(
     model_name = model_name.replace(" (AI-Tuned)", "").replace(" (Tuned)", "").strip()
 
     # ── Regression Models ─────────────────────────────────────────────────────
-    if model_name in ("LastValue", "LocalLevel", "SeasonalMean", "DampedSeasonal", "AutoRidge"):
+    if model_name in HISTORY_METHODS:
         from aads.tools.ml.forecast import HistoryForecaster
         return HistoryForecaster(model_name, **p)
     if model_name == "LinearRegression":
@@ -361,7 +362,7 @@ def train_and_evaluate_model(
 
     # Dynamic RAM Auto-Scaling: Keep Render 512MB safe while unlocking full dataset on local RAM
     max_samples = get_memory_budget_samples()
-    if len(X_train) > max_samples and model_name not in ("LastValue", "LocalLevel", "SeasonalMean", "DampedSeasonal", "AutoRidge"):
+    if len(X_train) > max_samples and model_name not in HISTORY_METHODS:
         if isinstance(X_train, pd.DataFrame):
             if y_train is not None and task_type == TaskType.CLASSIFICATION and getattr(y_train, "nunique", lambda: 0)() > 1:
                 try:
@@ -423,6 +424,7 @@ def train_and_evaluate_model(
 
     else:
         # If classification with string/categorical target, encode target to 0..K-1 integers
+        rare = False
         le = None
         if task_type == TaskType.CLASSIFICATION and y_tr is not None:
             le = LabelEncoder()
@@ -430,7 +432,8 @@ def train_and_evaluate_model(
             y_val_fit = le.transform(y_val)
             if len(le.classes_) == 2:
                 counts = np.bincount(y_tr_fit)
-                if counts.min() < .1*counts.sum():
+                rare = counts.min() < .1*counts.sum()
+                if rare:
                     # Keep the rare label positive even when it sorts first.
                     if counts[0] < counts[1]:
                         le.classes_ = le.classes_[::-1]
@@ -448,6 +451,11 @@ def train_and_evaluate_model(
         model.fit(X_tr, y_tr_fit)
         if le is not None:
             model.aads_classes_ = le.classes_
+            if rare and hasattr(model, "predict_proba") and len(np.unique(y_val_fit)) == 2:
+                from aads.tools.ml.threshold import RecallClassifier, binary_scores, histogram
+                prob = model.predict_proba(X_val)[:,1]
+                _, cutoff = binary_scores(histogram(y_val_fit, prob), rare=True)
+                model = RecallClassifier(model, cutoff)
         training_time = round(time.perf_counter() - start_time, 4)
         y_pred = np.asarray(model.predict(X_val)).ravel()
         metrics: dict[str, float] = {}
@@ -502,6 +510,8 @@ def train_and_evaluate_model(
                 "recall": round(rec, 4),
             }
 
+            if rare:
+                metrics["f2"] = round(5*prec*rec/max(4*prec+rec, 1e-12),4)
             if is_binary and hasattr(model, "predict_proba"):
                 try:
                     y_prob = model.predict_proba(X_val)[:, 1]
@@ -556,11 +566,11 @@ def rank_models(
             ),
         )
     else:
-        # Multi-metric sort for classification: F1 (desc), ROC-AUC (desc), Precision (desc), Accuracy (desc)
+        primary_score = "f2" if all("f2" in r["metrics"] for r in results) else "f1"
         sorted_results = sorted(
             results,
             key=lambda r: (
-                -r["metrics"].get("f1", -float("inf")),
+                -r["metrics"].get(primary_score, -float("inf")),
                 -r["metrics"].get("roc_auc", -float("inf")),
                 -r["metrics"].get("precision", -float("inf")),
                 -r["metrics"].get("accuracy", -float("inf")),
@@ -581,7 +591,7 @@ def rank_models(
         elif task_type == TaskType.CLUSTERING:
             primary = f"Silhouette={metrics.get('silhouette', 'N/A')}, Clusters={metrics.get('n_clusters', 'N/A')}"
         else:
-            primary = f"F1={metrics.get('f1', 'N/A')}, Accuracy={metrics.get('accuracy', 'N/A')}"
+            primary = f"{primary_score.upper()}={metrics.get(primary_score, 'N/A')}, Accuracy={metrics.get('accuracy', 'N/A')}"
 
         if rank == 1:
             reason = f"Rank 1: Best overall validation performance ({primary})."

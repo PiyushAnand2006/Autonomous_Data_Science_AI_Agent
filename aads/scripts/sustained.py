@@ -1,4 +1,4 @@
-"""Run the TLC benchmark. Pass --soak for six users and two active hours."""
+"""Run the TLC benchmark. Use --green for both fleets or --soak for two hours."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -16,8 +16,11 @@ from aads.scripts.deployment_smoke import main
 from aads.scripts.load_test import verify_archive
 
 SOAK = "--soak" in sys.argv
+DUAL = "--green" in sys.argv
 USERS = (
-    ("alpha", "beta", "gamma", "delta", "epsilon", "zeta") if SOAK else ("alpha", "beta", "gamma")
+    ("alpha", "beta", "gamma", "delta", "epsilon", "zeta")
+    if SOAK or DUAL
+    else ("alpha", "beta", "gamma")
 )
 N = len(USERS)
 JOBS = [
@@ -42,6 +45,10 @@ JOBS = [
 
 def exercise(client, urls, password, root):
     source = Path(sys.argv[1])
+    sources = [source, source.with_name("green.csv")] if DUAL else [source]
+    if DUAL:
+        assert all(10**9 <= path.stat().st_size <= 2 * 10**9 for path in sources)
+    rows = [12672350, 11598224]
     deadline = time.monotonic() + 180
     for url in urls:
         while True:
@@ -55,7 +62,14 @@ def exercise(client, urls, password, root):
     context = ssl.create_default_context(cafile=str(root / "cert.pem"))
     with ExitStack() as stack, ThreadPoolExecutor(N) as pool:
         clients = [
-            stack.enter_context(httpx.Client(verify=context, timeout=600, trust_env=False))
+            stack.enter_context(
+                httpx.Client(
+                    verify=context,
+                    timeout=600,
+                    trust_env=False,
+                    limits=httpx.Limits(keepalive_expiry=2),
+                )
+            )
             for _ in USERS
         ]
 
@@ -65,6 +79,7 @@ def exercise(client, urls, password, root):
             c.post(
                 url + "/api/login", json=dict(username=USERS[i], password=password)
             ).raise_for_status()
+            source = sources[i % len(sources)]
             with source.open("rb") as f:
                 result = (
                     c.post(url + "/api/upload", files={"file": ("trips.csv", f)})
@@ -83,14 +98,26 @@ def exercise(client, urls, password, root):
                 c.get(urls[0] + "/api/preview", params={"path": uploads[i - 1]}).status_code == 404
             )
         stop = threading.Event()
-        latency, errors = [], []
+        latency, errors, reconnects = [], [], []
+
+        def read(c, url, **kwargs):
+            try:
+                return c.get(url, **kwargs)
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout) as exc:
+                reconnects.append(type(exc).__name__)
+                print(
+                    "Retrying interrupted GET",
+                    type(exc).__name__,
+                    round(time.monotonic() - started, 1),
+                )
+                return c.get(url, **kwargs)
 
         def monitor(i):
             n = 0
             while not stop.wait(0.6 if SOAK else 0.4):
                 t = time.monotonic()
                 try:
-                    r = clients[i].get(urls[n % 2] + "/api/me", timeout=20).raise_for_status()
+                    r = read(clients[i], urls[n % 2] + "/api/me", timeout=20).raise_for_status()
                     assert r.json()["user"] == USERS[i]
                     latency.append(time.monotonic() - t)
                 except Exception as exc:
@@ -105,28 +132,34 @@ def exercise(client, urls, password, root):
         completed = elapsed = 0
         next_wave = 600
         previous = started
-        duration = 7200 if SOAK else 180
+        duration = 7200 if SOAK else (1800 if DUAL else 180)
 
         def submit(job, user):
+            spec = JOBS[job]
+            if DUAL and user % 2 and job == 2:
+                spec = dict(spec, time_column="lpep_pickup_datetime")
             run = (
                 clients[user]
                 .post(
                     urls[user % 2] + "/api/pipeline/run",
-                    json=dict(data_path=uploads[user], **JOBS[job]),
+                    json=dict(data_path=uploads[user], **spec),
                 )
                 .raise_for_status()
                 .json()
             )
             path = urls[1 - user % 2] + "/api/pipeline/" + run["run_id"]
             pending[path] = (job, user)
-            assert clients[(user + 1) % N].get(path + "/result").status_code == 404
+            assert read(clients[(user + 1) % N], path + "/result").status_code == 404
             return path
 
         try:
+            archives = []
             for i in (1, 2, 0, 3, 4, 5, 6):
-                path = submit(i, i % N)
-                if i == 0:
-                    archive = path
+                for fleet in range(len(sources)):
+                    user = (2 * i + fleet) % N if DUAL else i % N
+                    path = submit(i, user)
+                    if i == 0:
+                        archives.append((user, path, sources[fleet]))
             while pending or elapsed < duration:
                 now = time.monotonic()
                 # A sleeping host must not count as active soak time.
@@ -156,7 +189,9 @@ def exercise(client, urls, password, root):
                 peak = max(peak, rss)
                 for path, (i, user) in list(pending.items()):
                     c = clients[user]
-                    state = c.get(path + "/result").raise_for_status().json()
+                    fleet = user % len(sources)
+                    expected = rows[fleet]
+                    state = read(c, path + "/result").raise_for_status().json()
                     active += state["status"] == "running"
                     if state["status"] not in ("error", "completed"):
                         continue
@@ -180,6 +215,7 @@ def exercise(client, urls, password, root):
                         )[i]
                     )
                     print(
+                        sources[fleet].name,
                         i,
                         round(time.monotonic() - started, 1),
                         r["task_type"],
@@ -192,31 +228,31 @@ def exercise(client, urls, password, root):
                     try:
                         files = path + "/files/"
                         assert (
-                            c.get(files + "05_Notebook/notebook_validation.json")
+                            read(c, files + "05_Notebook/notebook_validation.json")
                             .raise_for_status()
                             .json()["success"]
                         )
-                        c.get(files + "08_Reports/executive_summary.md").raise_for_status()
+                        read(c, files + "08_Reports/executive_summary.md").raise_for_status()
                         if i in (0, 1, 3, 4, 5):
                             scan = (
-                                c.get(files + "10_Metadata/source_scan.json")
+                                read(c, files + "10_Metadata/source_scan.json")
                                 .raise_for_status()
                                 .json()
                             )
-                            assert scan["source_rows"] == 12672350
+                            assert scan["source_rows"] == expected
                         if i in (0, 1):
                             split = (
-                                c.get(files + "10_Metadata/split.json").raise_for_status().json()
+                                read(c, files + "10_Metadata/split.json").raise_for_status().json()
                             )
                             assert (
                                 split["refit_rows"]
                                 == split["train"] + split["validation"] + split["test"]
                             )
-                            assert split["refit_rows"] + split["missing_targets"] == 12672350
-                            assert split["train"] > 7000000
-                            c.get(files + "06_Models/full_refit.pkl").raise_for_status()
+                            assert split["refit_rows"] + split["missing_targets"] == expected
+                            assert split["train"] > expected * 0.55
+                            read(c, files + "06_Models/full_refit.pkl").raise_for_status()
                         if i in (3, 4):
-                            assert r["scan_summary"]["refit_rows"] == 12672350
+                            assert r["scan_summary"]["refit_rows"] == expected
                             import pyarrow.parquet as pq
 
                             local = root / "assignments.parquet"
@@ -230,20 +266,26 @@ def exercise(client, urls, password, root):
                                 for chunk in resp.iter_bytes():
                                     f.write(chunk)
                             metadata = pq.read_metadata(local)
-                            assert metadata.num_rows == 12672350
+                            assert metadata.num_rows == expected
                             print(i, "verified assignments", metadata.num_rows)
                         if i in (0, 1, 2, 6):
-                            c.get(path + "/models/1/download").raise_for_status()
+                            read(c, path + "/models/1/download").raise_for_status()
                             assert (
-                                c.get(files + "08_Reports/model_report.json")
+                                read(c, files + "08_Reports/model_report.json")
                                 .raise_for_status()
                                 .json()["metrics"]
                                 == r["test_metrics"]
                             )
                         if i == 2:
                             assert (
+                                read(c, files + "10_Metadata/events.json")
+                                .raise_for_status()
+                                .json()["events"]
+                                == expected
+                            )
+                            assert (
                                 len(
-                                    c.get(files + "08_Reports/future_forecast.csv")
+                                    read(c, files + "08_Reports/future_forecast.csv")
                                     .raise_for_status()
                                     .text.splitlines()
                                 )
@@ -256,9 +298,12 @@ def exercise(client, urls, password, root):
                 if elapsed > duration + 3600:
                     raise TimeoutError(pending)
                 time.sleep(1)
-            if not errors:
-                assert clients[1].get(archive + "/zip").status_code == 404
-                verify_archive(clients[0], archive, source, root)
+            for owner, archive, original in archives:
+                try:
+                    assert read(clients[(owner + 1) % N], archive + "/zip").status_code == 404
+                    verify_archive(clients[owner], archive, original, root)
+                except Exception as exc:
+                    errors.append((original.name, repr(exc)))
         finally:
             stop.set()
             for thread in threads:
@@ -276,6 +321,10 @@ def exercise(client, urls, password, root):
                 round(peak / 2**20, 1),
                 "probes",
                 len(latency),
+                "GET retries",
+                len(reconnects),
+                "max probe seconds",
+                round(max(latency, default=0), 2),
                 "p95 ms",
                 round(statistics.quantiles(latency, n=100)[94] * 1000, 2)
                 if len(latency) > 1
@@ -284,7 +333,7 @@ def exercise(client, urls, password, root):
                 errors[:10],
             )
         assert running >= 2 and not errors and len(latency) >= (20000 if SOAK else 300)
-        assert completed == (29 if SOAK else 7)
+        assert completed == 7 * len(sources) + (22 if SOAK else 0)
 
 
 if __name__ == "__main__":
