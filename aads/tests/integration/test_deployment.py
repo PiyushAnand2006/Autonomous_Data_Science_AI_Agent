@@ -59,6 +59,25 @@ def consume(root, callback):
     assert jobs.take_one(root, callback, {}, threading.Event())
 
 
+def test_production_worker_isolates_training(tmp_path, monkeypatch):
+    monkeypatch.setenv("AADS_ENV", "production")
+    jobs.initialize(tmp_path)
+    jobs.enqueue(tmp_path, "owner", "local", {"data_path": "data.csv", "execution_mode": "local"})
+    stop = multiprocessing.get_context("spawn").Event()
+    thread = threading.Thread(target=jobs.worker, args=(tmp_path, record, {}, stop))
+    thread.start()
+    try:
+        deadline = time.monotonic() + 30
+        while jobs.get(tmp_path, "owner", "local")["status"] != "completed":
+            assert time.monotonic() < deadline
+            time.sleep(.1)
+        assert int((tmp_path / "local").read_text()) != os.getpid()
+    finally:
+        stop.set()
+        thread.join(10)
+    assert not thread.is_alive()
+
+
 def test_process_recovery_and_retention(tmp_path):
     jobs.initialize(tmp_path)
     ctx = multiprocessing.get_context("spawn")

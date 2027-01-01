@@ -69,6 +69,8 @@ class BatchModel:
         self.classes_ = None
         self.threshold = 0.5
         self.rare = False
+        self.min_recall = None
+        self.ordered_hours = False
         self.level_weight = 0.0
         self.elapsed_time = False
 
@@ -90,6 +92,12 @@ class BatchModel:
                 cols.append(pd.to_numeric(s, errors="coerce"))
         if getattr(self, "elapsed_time", False):
             cols.append((times[1] - times[0]).dt.total_seconds())
+        if getattr(self, "ordered_hours", False):
+            for t in times:
+                cols.extend([t.dt.second, t.dt.dayofyear])
+            for t in times:
+                # Preserve adjacency across day, month and year boundaries.
+                cols.append((t - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta(hours=1))
         x = np.column_stack([v.to_numpy(dtype=np.float32, na_value=np.nan) for v in cols])
         x[~np.isfinite(x)] = np.nan
         return x
@@ -126,7 +134,7 @@ def score(model, x, y, rounds, threshold=None):
             err = actual - p
             stats += [len(actual), actual.sum(), actual @ actual, np.abs(err).sum(), err @ err]
     if k == 2:
-        return binary_scores(hist, threshold, model.rare)
+        return binary_scores(hist, threshold, model.rare, model.min_recall)
     if k:
         f1 = 2 * cm.diagonal() / np.maximum(1, cm.sum(axis=0) + cm.sum(axis=1))
         return dict(
@@ -161,6 +169,8 @@ def run(path, frame, config, state, artifacts, notify):
     ):
         raise ValueError("Need usable predictors and three nonempty partitions")
     model = BatchModel(frame, features)
+    model.ordered_hours = classification and bool(model.dates)
+    model.min_recall = config.min_rare_recall
     model.elapsed_time = classification and len(model.dates) == 2
     width = model.encode(frame.iloc[:1]).shape[1]
     rows = state.scan_summary["source_rows"]
@@ -270,6 +280,12 @@ def run(path, frame, config, state, artifacts, notify):
                     boost_from_average=False,
                     scale_pos_weight=float(np.sqrt(freq.max() / freq.min())),
                 )
+                if model.rare:
+                    params.update(num_leaves=48, feature_fraction=0.9, lambda_l2=10)
+                    if model.dates:
+                        params["max_bin_by_feature"] = [511] * (width - len(model.dates)) + [
+                            8192
+                        ] * len(model.dates)
                 # Index 1 always denotes the minority in the training partition.
                 if freq[0] < freq[1]:
                     classes = {key: 1 - index for key, index in classes.items()}
@@ -292,14 +308,14 @@ def run(path, frame, config, state, artifacts, notify):
                 centered = recent - recent.mean(axis=1, keepdims=True)
                 strength = centered.mean(axis=0).var() / max(centered.var(), 1e-12)
                 model.level = float(recent[-2:].mean())
-                model.level_weight = 0.5 * (1 - np.clip(strength, 0, 1))
+                model.level_weight = 0.75 * (1 - np.clip(strength, 0, 1))
             dataset = lgb.Dataset(x, label=y, params=params)
             booster = lgb.train(params, dataset, num_boost_round=rounds)
             if dataset.num_data() != len(y):
                 raise ValueError("Incomplete training")
             return booster
 
-        checkpoints = (16, 48, 96) if model.rare else (16, 48)
+        checkpoints = (16, 48, 96, 128) if model.rare else (16, 48)
         notify(
             f"[ML EXPERIMENT] Fitting {counts[0]:,} rows, validating {len(checkpoints)} boosting checkpoints"
         )
@@ -312,6 +328,8 @@ def run(path, frame, config, state, artifacts, notify):
             seasonal = SeasonalLevel(period).fit(train_y)
             candidates.append((0, seasonal.evaluate(vy), None))
         metric = ("f2" if model.rare else "f1") if classification else "rmse"
+        if model.rare and model.min_recall is not None:
+            metric = "precision"
         candidates.sort(key=lambda c: c[1][metric], reverse=classification)
         rounds, validation, threshold = candidates[0]
         model.rounds, model.threshold = rounds, threshold

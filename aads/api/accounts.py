@@ -38,14 +38,21 @@ def identity(user, encoded):
     return digest("account:" + user) + ":" + digest(encoded)
 
 
-def authenticate(root, token, accounts):
+def last_run(db, owner):
+    last = db.execute("SELECT id FROM jobs WHERE owner=? AND status!='error' ORDER BY updated DESC LIMIT 1",
+                      (owner,)).fetchone()
+    return last["id"] if last else None
+
+
+def authenticate(root, token, accounts, include_last):
     with database(root) as db:
         row = db.execute("SELECT owner FROM sessions WHERE digest=? AND expires>?", (digest(token), time.time())).fetchone()
-    if row:
-        for user, encoded in accounts.items():
-            if row["owner"] == identity(user, encoded):
-                return user, row["owner"].split(":")[0]
-    return None, None
+        if row:
+            for user, encoded in accounts.items():
+                if row["owner"] == identity(user, encoded):
+                    owner = row["owner"].split(":")[0]
+                    return user, owner, last_run(db, owner) if include_last else None
+    return None, None, None
 
 
 def login(root, accounts, body, previous):

@@ -4,7 +4,30 @@
 
 The source was the [New York City Taxi and Limousine Commission yellow trip records](https://www.nyc.gov/site/tlc/about/tlc-trip-record-data.page) for January through April 2023. Four Parquet files contained 12,672,737 rows. Filtering to pickup timestamps in each file's stated month removed 387 records. All 19 columns were preserved in the 1,376,332,536-byte CSV (1.376 GB or 1.282 GiB). No padding, duplication or upsampling was used.
 
-## Two-fleet benchmark
+## Precision and timeout retest
+
+Six accounts uploaded the two real CSVs described below in 116.83 seconds. Two HTTPS servers each dispatched local training to a separate process. The 14 jobs covered classification, event forecasting, regression, clustering, anomaly detection, descriptive analysis and streaming regression on both fleets. All finished, including notebook validation, report checks, model downloads and account isolation checks. Both clustering and anomaly exports covered every source row. Both regression ZIPs contained 45 members and reproduced the original CSV hashes.
+
+The run recorded 5,072 active seconds, 10,401.83 wall seconds after upload and 3,272.8 MiB peak sampled child RSS. Of 66,575 authenticated account probes, p95 latency was 187 ms and the maximum was 3,757.33 seconds including host suspension. Ten probes exceeded 20 seconds. The harness logged eight first-attempt GET timeouts and all recovered on one retry. No job submissions were replayed. Windows recorded Modern Standby during the run. These are local HTTPS measurements across an interrupted workload. They do not establish an uninterrupted service latency guarantee.
+
+| Held-out metric | Earlier yellow | Retest yellow | Earlier green | Retest green |
+| --- | ---: | ---: | ---: | ---: |
+| Minority precision | 11.86% | 11.47% | 5.48% | 5.71% |
+| Minority recall | 13.60% | 14.66% | 20.43% | 21.53% |
+| Fixed-origin hourly demand R² | 0.9716 | 0.9716 | 0.9254 | 0.9279 |
+| Rolling 336-hour RMSE | 408.82 | 408.82 | 180.01 | 182.01 |
+
+The dual run used validation recall floors of 0.142 and 0.212 respectively. Validation selected 128 and 96 rounds. The thresholds were frozen for the test split. Classification then refit on all 12,345,481 labeled yellow trips and 11,598,224 green trips. The scores describe the held-out evaluation models, not the all-row refits.
+
+**Final yellow operating point.** After seeing the yellow precision loss, we removed the extra recall margin and ran the complete yellow classification workflow again with a 0.136 validation minimum, matching the earlier recall to two decimal places in percent. On the same 2,469,479 test rows, precision reached **13.02%**, recall **13.94%** and F1 **0.1347**. The single job ran under three accounts polling for 884 active seconds. All 6,326 probes succeeded without retries, with p95 of 31 ms and maximum of 620 ms. The benchmark now uses 0.136 for yellow and 0.212 for green. These are explicit benchmark inputs. The application keeps the existing F2 rule when no recall floor is supplied. Both classifiers still miss most minority cases and generate many false alarms.
+
+The harness removed temporary uploads and project copies on exit. Both source CSVs and all 12 downloaded Parquet files were deleted after the final run.
+
+The green demand model normalized each of the last four weeks by its mean and scaled the average hourly profile to the latest week. The yellow model retained the seasonal median. Green single-origin error improved while rolling error rose slightly. On the separate 78-month IBM test, in-memory R² moved from −0.4933 to −0.4430 and the large-file score from 0.0006 to 0.0036. These IBM results still show little predictive value.
+
+An earlier attempt used categorical hours, which hurt precision on both fleets. It also lost one notebook to a timeout across a host pause. The retest used ordered hours. The same holdouts have informed development across attempts. Random trip splits can share the same hours across partitions. Validate on a new period before deployment.
+
+## Earlier two-fleet benchmark
 
 The second dataset used the same TLC archive's green taxi records for January through August 2016. Filtering by each file's pickup month produced 11,598,224 records in a 1,223,841,136-byte CSV. The 2023 yellow and 2016 green files are distinct trip populations from the same city.
 
@@ -121,6 +144,7 @@ python -m aads.scripts.prepare_tlc /path/to/disposable-directory
 python -m aads.scripts.load_test /path/to/disposable-directory/trips.csv
 python -m aads.scripts.sustained /path/to/disposable-directory/trips.csv
 python -m aads.scripts.sustained /path/to/disposable-directory/trips.csv --soak
+python -m aads.scripts.sustained /path/to/disposable-directory/trips.csv --classification-only
 python -m aads.scripts.prepare_tlc /path/to/disposable-directory --green
 python -m aads.scripts.sustained /path/to/disposable-directory/trips.csv --green
 ```

@@ -46,7 +46,7 @@ def test_calendar_anchor():
     predicted = pickle.loads(pickle.dumps(model)).predict(x)
     np.testing.assert_array_equal(predicted[:2], [10, 10])
     # The calendar predicts 2.5 and the last two blocks average 5.
-    assert predicted[-1] == pytest.approx(3.75 + (10 - 3.75) * np.exp(-3))
+    assert predicted[-1] == pytest.approx((1 - np.exp(-3)) * (5 - 2.5 * np.exp(-3)) + 10 * np.exp(-3))
     rolling, _ = rolling_predictions(model, y, x, np.arange(8), 2)
     np.testing.assert_array_equal(rolling, [10, 10, 0.5, 0.5, 2.5, 2.5, 4.5, 4.5])
 
@@ -88,6 +88,9 @@ def test_recall_cutoff_is_frozen_for_test():
     rare, threshold = binary_scores(counts, rare=True)
     assert rare["recall"] > default["recall"]
     assert rare["f1"] >= 0.8 * default["f1"]
+    constrained, _ = binary_scores(counts, rare=True, min_recall=0.6)
+    assert constrained["precision"] == 1 and constrained["recall"] == 0.6
+    assert binary_scores(counts, rare=True, min_recall=0.61)[0]["recall"] == 1
     counts[0, 3000] = 300
     test, cutoff = binary_scores(counts, threshold, rare=True)
     assert cutoff == threshold
@@ -96,6 +99,8 @@ def test_recall_cutoff_is_frozen_for_test():
 
 def test_robust_and_recent_profiles():
     history = np.tile([5.0, 10.0], 8)
+    scaled = HistoryForecaster("ScaledSeasonal", 2).fit(None, [1, 2, 4, 8])
+    np.testing.assert_allclose(scaled.predict(range(4)), [4, 8, 4, 8])
     history[0] = 500
     med = HistoryForecaster("SeasonalMedian", 2).fit(None, history)
     np.testing.assert_array_equal(med.predict(range(4)), [5, 10, 5, 10])
@@ -107,8 +112,11 @@ def test_robust_and_recent_profiles():
 def test_elapsed_time_replays_raw_timestamps():
     from aads.agents.full_fit import BatchModel
 
-    dates = pd.date_range("2023-01-01", periods=2)
+    dates = pd.date_range("2022-12-31 23:00", periods=2, freq="h")
     frame = pd.DataFrame({"start": dates, "end": dates + pd.Timedelta(seconds=37)})
     model = BatchModel(frame, list(frame))
     model.elapsed_time = True
     np.testing.assert_array_equal(model.encode(frame.astype(str))[:, -1], [37, 37])
+    model.ordered_hours = True
+    encoded = model.encode(frame.astype(str))
+    np.testing.assert_array_equal(encoded[1, -2:] - encoded[0, -2:], [1, 1])

@@ -356,6 +356,7 @@ def train_and_evaluate_model(
     task_type: TaskType = TaskType.CLASSIFICATION,
     random_state: int = 42,
     params: Optional[dict] = None,
+    min_rare_recall: float | None = None,
 ) -> tuple[Any, dict[str, float], np.ndarray, float]:
     """Train a model and compute holdout validation metrics and training duration."""
     model = _instantiate_model(model_name, task_type, random_state=random_state, params=params)
@@ -454,7 +455,7 @@ def train_and_evaluate_model(
             if rare and hasattr(model, "predict_proba") and len(np.unique(y_val_fit)) == 2:
                 from aads.tools.ml.threshold import RecallClassifier, binary_scores, histogram
                 prob = model.predict_proba(X_val)[:,1]
-                _, cutoff = binary_scores(histogram(y_val_fit, prob), rare=True)
+                _, cutoff = binary_scores(histogram(y_val_fit, prob), rare=True, min_recall=min_rare_recall)
                 model = RecallClassifier(model, cutoff)
         training_time = round(time.perf_counter() - start_time, 4)
         y_pred = np.asarray(model.predict(X_val)).ravel()

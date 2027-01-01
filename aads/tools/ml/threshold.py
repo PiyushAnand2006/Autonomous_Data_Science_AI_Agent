@@ -21,7 +21,7 @@ def histogram(y, probabilities):
     return np.array([np.bincount(bins[y == label], minlength=10001) for label in range(2)])
 
 
-def binary_scores(hist, threshold=None, rare=False):
+def binary_scores(hist, threshold=None, rare=False, min_recall=None):
     # Tune on validation counts only. Freeze the cutoff for the independent test.
     fp, tp = np.cumsum(hist[:, ::-1], axis=1)[:, ::-1]
     negatives, positives = hist.sum(axis=1)
@@ -31,6 +31,9 @@ def binary_scores(hist, threshold=None, rare=False):
         if not positives or not negatives:
             raise ValueError("Validation needs examples of both labels to tune the threshold")
         objective = np.where(f1 >= 0.8 * f1.max(), f2, -1) if rare else f1
+        if rare and min_recall is not None:
+            precision = tp / np.maximum(1, tp + fp)
+            objective = np.where(tp >= positives * min_recall, precision, -1)
         i = int(objective.argmax())
     else:
         i = round(threshold * 10000)

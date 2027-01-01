@@ -62,6 +62,7 @@ def test_origin_isolation():
         "SeasonalMean",
         "SeasonalMedian",
         "RecentSeasonal",
+        "ScaledSeasonal",
         "DampedSeasonal",
         "AutoRidge",
         "LocalLevel",
@@ -71,7 +72,7 @@ def test_origin_isolation():
             kind,
             7
             if kind
-            in ("SeasonalMean", "SeasonalMedian", "RecentSeasonal", "DampedSeasonal", "AutoRidge")
+            in ("SeasonalMean", "SeasonalMedian", "RecentSeasonal", "ScaledSeasonal", "DampedSeasonal", "AutoRidge")
             else 1,
         ).fit(None, recent)
         before, baseline = rolling_predictions(model, recent, future, test, 4)
@@ -89,10 +90,12 @@ def test_full_refit_includes_every_label(tmp_path, task):
     signal = rng.normal(size=n)
     labels = np.where(signal > 2.6, "alert", "normal") if task == "classification" else signal**2
     df = pd.DataFrame({"x": signal, "group": rng.choice(["A", "B"], n), "label": labels})
+    if task == "classification":
+        df["event_time"] = pd.date_range("2020", periods=48, freq="h").take(np.arange(n) % 48)
     df.loc[13, "label"] = None
     path = tmp_path / "input.parquet"
     df.to_parquet(path, index=False)
-    config = AADSConfig(large_file_bytes=1, working_rows=150)
+    config = AADSConfig(large_file_bytes=1, working_rows=150, min_rare_recall=0.8)
     result = AADSOrchestrator(config, tmp_path).run_pipeline(path, task, "label")
     folder = Path(result["run_dir"])
     counts = json.loads((folder / "10_Metadata/split.json").read_text())
@@ -103,11 +106,13 @@ def test_full_refit_includes_every_label(tmp_path, task):
         ("full_refit.pkl", n - 1),
     ]:
         fitted = pickle.loads((folder / "06_Models" / filename).read_bytes())
-        tree = fitted.booster.dump_model()["tree_info"][0]["tree_structure"]
-        assert tree["internal_count"] == expected
+        for tree in fitted.booster.dump_model()["tree_info"]:
+            root = tree["tree_structure"]
+            assert root.get("internal_count", root.get("leaf_count")) == expected
         assert fitted.predict(df.head()).shape == (5,)
     if task == "classification":
         assert fitted.classes_[1] == "alert"
+        assert fitted.ordered_hours and fitted.min_recall == 0.8
         assert result["test_metrics"]["f1"] > 0.7
     else:
         assert result["test_metrics"]["r2"] > 0.85

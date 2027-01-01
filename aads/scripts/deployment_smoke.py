@@ -107,7 +107,7 @@ def main(check=check, usernames=("test",)):
                     port = str(sock.getsockname()[1])
                 urls.append("https://127.0.0.1:" + port)
                 command = [sys.executable, "-m", "uvicorn", "aads.api.server:app", "--host", "127.0.0.1",
-                           "--port", port, "--ssl-keyfile", str(root / "key.pem"), "--ssl-certfile", str(root / "cert.pem")]
+                           "--timeout-keep-alive", "30", "--port", port, "--ssl-keyfile", str(root / "key.pem"), "--ssl-certfile", str(root / "cert.pem")]
                 procs.append(subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL))
             context = ssl.create_default_context(cafile=str(root / "cert.pem"))
             with httpx.Client(verify=context, timeout=600, trust_env=False) as client:

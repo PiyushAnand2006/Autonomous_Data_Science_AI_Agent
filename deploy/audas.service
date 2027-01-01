@@ -11,7 +11,7 @@ StateDirectoryMode=0700
 Environment=AADS_ENV=production AADS_WEB_STORAGE=/var/lib/audas AADS_RETENTION_DAYS=30
 Environment=OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 POLARS_MAX_THREADS=2 MPLBACKEND=Agg MPLCONFIGDIR=/var/lib/audas/mpl
 EnvironmentFile=/etc/audas.env
-ExecStart=/opt/audas/.venv/bin/python -m uvicorn aads.api.server:app --host 127.0.0.1 --port 8196 --workers 2 --proxy-headers --forwarded-allow-ips=127.0.0.1
+ExecStart=/opt/audas/.venv/bin/python -m uvicorn aads.api.server:app --host 127.0.0.1 --port 8196 --workers 2 --timeout-keep-alive 30 --proxy-headers --forwarded-allow-ips=127.0.0.1
 Restart=on-failure
 RestartSec=5
 UMask=0077

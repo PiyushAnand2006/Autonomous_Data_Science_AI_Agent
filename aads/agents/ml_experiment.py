@@ -165,6 +165,7 @@ class MLExperimentAgent:
                     task_type=task_type,
                     random_state=state.random_seed,
                     params=custom_p,
+                    min_rare_recall=self.config.min_rare_recall,
                 )
                 if forecast_times is not None and self.config.forecast_horizon:
                     from aads.tools.ml.forecast import HistoryForecaster, rolling_predictions

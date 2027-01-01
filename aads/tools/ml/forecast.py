@@ -8,6 +8,7 @@ from sklearn.linear_model import Ridge
 SEASONAL_METHODS = (
     "SeasonalMean",
     "SeasonalMedian",
+    "ScaledSeasonal",
     "RecentSeasonal",
     "DampedSeasonal",
     "AutoRidge",
@@ -42,6 +43,13 @@ class HistoryForecaster(RegressorMixin, BaseEstimator):
                 self.window_ = np.average(history, axis=0, weights=0.75 ** np.arange(cycles)[::-1])
             else:
                 self.window_ = history.mean(axis=0)
+        elif self.method == "ScaledSeasonal":
+            cycles = min(4, len(values) // p)
+            history = values[-cycles * p :].reshape(cycles, p)
+            levels = history.mean(axis=1, keepdims=True)
+            if cycles < 2 or history.min() < 0 or levels.min() <= 0:
+                raise ValueError("Scaling requires two nonnegative seasons with positive means")
+            self.window_ = (history / levels).mean(axis=0) * levels[-1]
         elif self.method == "DampedSeasonal":
             cycles = min(12, len(values) // p)
             if cycles < 3:
@@ -75,7 +83,8 @@ class HistoryForecaster(RegressorMixin, BaseEstimator):
                 weight = np.exp(-np.arange(1, len(tail) + 1) / self.horizon)
                 trend = np.asarray(self.calendar_.predict(X[self.horizon :])).ravel()
                 # As lead grows, shrink calendar extrapolation toward the recent level.
-                anchor = (trend + getattr(self, "level_", trend)) / 2
+                level = getattr(self, "level_", trend)
+                anchor = level + (trend - level) * weight
                 tail[:] = weight * tail + (1 - weight) * anchor
             return result
         start = len(self.window_)

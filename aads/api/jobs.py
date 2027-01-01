@@ -1,7 +1,9 @@
 """Single-host durable queue. OS file locks release on worker death."""
 import json
 import logging
+import multiprocessing
 import os
+from concurrent.futures import ProcessPoolExecutor
 import shutil
 import sqlite3
 import time
@@ -25,13 +27,15 @@ def database(root):
 
 def initialize(root):
     root.mkdir(parents=True, exist_ok=True)
-    with database(root) as db:
+    with FileLock(root / "initialize.lock"), database(root) as db:
+        db.execute("PRAGMA journal_mode=WAL")
         db.executescript("""
         CREATE TABLE IF NOT EXISTS jobs (
           id TEXT PRIMARY KEY, owner TEXT, payload TEXT, source TEXT,
           status TEXT, message TEXT, updated REAL, decision INTEGER, attempts INTEGER DEFAULT 0
         );
         CREATE INDEX IF NOT EXISTS pending ON jobs(status, updated);
+        CREATE INDEX IF NOT EXISTS recent ON jobs(owner, updated DESC);
         CREATE TABLE IF NOT EXISTS uploads (owner TEXT, name TEXT PRIMARY KEY, created REAL);
         CREATE TABLE IF NOT EXISTS sessions (digest TEXT PRIMARY KEY, owner TEXT, expires REAL);
         """)
@@ -108,11 +112,13 @@ def submit(root, owner, uid, payload, keys, request):
         raise
 
 
-def take_one(root, execute, keys, stop):
+def take_one(root, execute, keys, stop, reserved_only=False):
     with database(root) as db:
         pending = db.execute("SELECT id FROM jobs WHERE status IN ('queued','running','waiting') ORDER BY updated").fetchall()
     for item in pending:
         uid = item["id"]
+        if reserved_only and uid not in keys:
+            continue
         try:
             with keys[uid][1] if uid in keys else FileLock(root / (uid + ".lock"), timeout=0):
                 with database(root) as db:
@@ -151,15 +157,39 @@ def take_one(root, execute, keys, stop):
     return False
 
 
+def _init_child(stop):
+    global _stop
+    _stop = stop
+
+
+def _take_local(root, execute):
+    return take_one(root, execute, {}, _stop)
+
+
 def worker(root, execute, keys, stop):
+    # Keep the job lock in the training process. Credentials stay in the API process.
+    isolate = os.getenv("AADS_ENV", "development") != "development"
+    pool = None
     next_cleanup = 0
     while not stop.is_set():
         try:
             if time.monotonic() >= next_cleanup:
                 next_cleanup = time.monotonic() + 3600
                 cleanup(root, int(os.getenv("AADS_RETENTION_DAYS", "0")))
-            if take_one(root, execute, keys, stop):
+            if not isolate or keys:
+                taken = take_one(root, execute, keys, stop, reserved_only=isolate)
+            else:
+                if pool is None:
+                    pool = ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn"),
+                                               initializer=_init_child, initargs=(stop,))
+                taken = pool.submit(_take_local, root, execute).result()
+            if taken:
                 continue
         except Exception:
+            if pool is not None:
+                pool.shutdown(wait=False)
+                pool = None
             log.exception("Queue maintenance failed")
         stop.wait(.5)
+    if pool is not None:
+        pool.shutdown()

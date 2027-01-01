@@ -18,6 +18,7 @@ from starlette.background import BackgroundTask
 from aads.tools.loaders.registry import LoaderRegistry
 import json
 import math
+import multiprocessing
 import os
 import time
 from contextlib import asynccontextmanager
@@ -62,7 +63,7 @@ async def lifespan(app):
     app.state.accounts = accounts.configured()
     root = storage()
     jobs.initialize(root)
-    stop = threading.Event()
+    stop = multiprocessing.get_context("spawn").Event() if app.state.accounts else threading.Event()
     thread = threading.Thread(target=jobs.worker, args=(root, execute, _keys, stop), daemon=True)
     thread.start()
     try:
@@ -104,7 +105,9 @@ async def session_scope(request: Request, call_next):
             return JSONResponse({"detail": "HTTPS required"}, status_code=403)
         if request.url.path.startswith("/api/") and request.url.path not in ("/api/health", "/api/login"):
             token = request.cookies.get("aads_auth", "")
-            user, owner = await asyncio.to_thread(accounts.authenticate, storage(), token, users)
+            user, owner, request.state.last = await asyncio.to_thread(
+                accounts.authenticate, storage(), token, users, request.url.path == "/api/me"
+            )
             if not user:
                 return JSONResponse({"detail": "Login required"}, status_code=401)
             _owner.set(owner)
@@ -158,10 +161,10 @@ def logout(request: Request):
 
 @app.get("/api/me")
 def me(request: Request):
+    if app.state.accounts:
+        return {"user": request.state.user, "last_run": request.state.last}
     with jobs.database(storage()) as db:
-        last = db.execute("SELECT id FROM jobs WHERE owner=? AND status!='error' ORDER BY updated DESC LIMIT 1",
-                          (_owner.get(),)).fetchone()
-    return {"user": getattr(request.state, "user", None), "last_run": last["id"] if last else None}
+        return {"user": None, "last_run": accounts.last_run(db, _owner.get())}
 
 
 class PipelineRequest(BaseModel):
@@ -174,6 +177,7 @@ class PipelineRequest(BaseModel):
     random_seed: int = Field(default=42, ge=0, le=4294967295)
     stream_features: list[str] = Field(default_factory=list, max_length=32)
     event_interval: Optional[str] = None
+    min_rare_recall: float | None = Field(default=None, gt=0, le=1)
     forecast_horizon: int = Field(default=7, ge=0, le=4096)
     time_column: Optional[str] = None
     storage_dir: str = ""
@@ -285,6 +289,7 @@ def execute(root, owner, run_id, payload, key, stop):
         "execution_mode": req.execution_mode,
         "random_seed": req.random_seed,
         "stream_features": req.stream_features, "event_interval": req.event_interval,
+        "min_rare_recall": req.min_rare_recall,
         "forecast_horizon": req.forecast_horizon, "time_column": req.time_column,
         "default_engine": engine_map.get(req.engine, ExecutionEngine.PANDAS),
         "top_models_count": 4,

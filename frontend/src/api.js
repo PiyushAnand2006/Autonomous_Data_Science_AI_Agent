@@ -8,7 +8,18 @@
 export const API_BASE = (import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:8000' : '')).replace(/\/+$/, '');
 
 const request = async (url, options) => {
-  const res = await fetch(url, { ...options, credentials: 'include' });
+  const init = { ...options, credentials: 'include' };
+  let res;
+  if ((init.method || 'GET') === 'GET' && !init.signal) {
+    // A stale keep-alive can drop a poll. Never replay a submission.
+    const read = () => fetch(url, { ...init, signal: AbortSignal.timeout(30000) });
+    res = await read().catch(error => {
+      if (error instanceof TypeError || error.name === 'TimeoutError') return read();
+      throw error;
+    });
+  } else {
+    res = await fetch(url, init);
+  }
   if (res.status === 401 && !url.endsWith('/login') && !url.endsWith('/me')) {
     window.dispatchEvent(new Event('session-expired'));
   }

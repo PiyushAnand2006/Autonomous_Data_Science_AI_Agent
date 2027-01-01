@@ -1,4 +1,4 @@
-"""Run the TLC benchmark. Use --green for both fleets or --soak for two hours."""
+"""TLC benchmark. Use --green for both fleets, --classification-only to check cutoffs."""
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
@@ -17,6 +17,7 @@ from aads.scripts.load_test import verify_archive
 
 SOAK = "--soak" in sys.argv
 DUAL = "--green" in sys.argv
+WORKFLOWS = (1,) if "--classification-only" in sys.argv else (1, 2, 0, 3, 4, 5, 6)
 USERS = (
     ("alpha", "beta", "gamma", "delta", "epsilon", "zeta")
     if SOAK or DUAL
@@ -103,7 +104,7 @@ def exercise(client, urls, password, root):
         def read(c, url, **kwargs):
             try:
                 return c.get(url, **kwargs)
-            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout) as exc:
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout, httpx.ConnectTimeout) as exc:
                 reconnects.append(type(exc).__name__)
                 print(
                     "Retrying interrupted GET",
@@ -136,6 +137,9 @@ def exercise(client, urls, password, root):
 
         def submit(job, user):
             spec = JOBS[job]
+            if job == 1:
+                # Set the validation floor before fitting. Test labels never choose a cutoff.
+                spec = dict(spec, min_rare_recall=0.212 if DUAL and user % 2 else 0.136)
             if DUAL and user % 2 and job == 2:
                 spec = dict(spec, time_column="lpep_pickup_datetime")
             run = (
@@ -154,7 +158,7 @@ def exercise(client, urls, password, root):
 
         try:
             archives = []
-            for i in (1, 2, 0, 3, 4, 5, 6):
+            for i in WORKFLOWS:
                 for fleet in range(len(sources)):
                     user = (2 * i + fleet) % N if DUAL else i % N
                     path = submit(i, user)
@@ -323,6 +327,10 @@ def exercise(client, urls, password, root):
                 len(latency),
                 "GET retries",
                 len(reconnects),
+                "first-attempt timeouts",
+                sum(name.endswith("Timeout") for name in reconnects),
+                "probes over 20 seconds including host suspension",
+                sum(seconds > 20 for seconds in latency),
                 "max probe seconds",
                 round(max(latency, default=0), 2),
                 "p95 ms",
@@ -332,8 +340,9 @@ def exercise(client, urls, password, root):
                 "errors",
                 errors[:10],
             )
-        assert running >= 2 and not errors and len(latency) >= (20000 if SOAK else 300)
-        assert completed == 7 * len(sources) + (22 if SOAK else 0)
+        expected_jobs = len(WORKFLOWS) * len(sources) + (22 if SOAK else 0)
+        assert running >= min(2, expected_jobs) and not errors and len(latency) >= (20000 if SOAK else 300)
+        assert completed == expected_jobs
 
 
 if __name__ == "__main__":
